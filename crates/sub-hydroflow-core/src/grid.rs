@@ -402,6 +402,34 @@ pub fn f32_to_f16(v: f32) -> u16 {
     sign | (base + rounded as u16)
 }
 
+/// Pack a contiguous field as round-to-nearest-even binary16 words.
+pub fn pack_f16(values: &[f32]) -> Vec<u16> {
+    let mut out = vec![0; values.len()];
+    crate::simd::half(&mut out, values);
+    out
+}
+
+// Interleave four planes in bounded stack tiles, preserving the little-endian
+// RGBA wire layout without a second full-size texture allocation.
+pub(crate) fn rgba16f([r, g, b, a]: [&[f32]; 4]) -> Vec<u8> {
+    const PIXELS: usize = 64;
+    let mut input = [[0.0; 4]; PIXELS];
+    let mut words = [0; PIXELS * 4];
+    let mut bytes = Vec::with_capacity(r.len() * 8);
+    for start in (0..r.len()).step_by(PIXELS) {
+        let n = (r.len() - start).min(PIXELS);
+        for (j, pixel) in input[..n].iter_mut().enumerate() {
+            let i = start + j;
+            *pixel = [r[i], g[i], b[i], a[i]];
+        }
+        crate::simd::half(&mut words[..4 * n], input[..n].as_flattened());
+        for &word in &words[..4 * n] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+    bytes
+}
+
 /// Convert IEEE-754 binary16 (`u16`) back to `f32`.
 #[inline]
 pub fn f16_to_f32(h: u16) -> f32 {

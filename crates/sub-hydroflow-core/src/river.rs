@@ -5,7 +5,7 @@ use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::grid::{f32_to_f16, GridView};
+use crate::grid::{rgba16f, GridView};
 use crate::HydroError;
 
 /// Configuration for [`solve_river_flow`].
@@ -196,11 +196,15 @@ pub fn solve_river_flow(bed: &GridView<'_>, cfg: &RiverConfig) -> Result<RiverRe
             inv_cond[i] = 1.0 / cond;
         }
 
-        // Each colour has a separate padded plane. Vertical neighbours have
-        // the same packed column, horizontal neighbours differ by at most one.
-        let pitch = lw.div_ceil(2) + 2;
-        let size = pitch * (lh + 2);
-        let packed = |x: usize, y: usize| (y + 1) * pitch + 1 + x / 2;
+        // Split each colour by row parity. In each of the four planes all
+        // neighbour offsets are constant, so a whole plane uses one SIMD call.
+        // Missing neighbours and unused lanes have zero weights. Guard rows
+        // keep the shifted slices in bounds even at the ends of the plane.
+        let pitch = lw.div_ceil(2);
+        let count = (pitch * lh.div_ceil(2)).next_multiple_of(16);
+        let plane = count + 2 * pitch;
+        let size = 2 * plane;
+        let packed = |x: usize, y: usize| (y & 1) * plane + (y / 2 + 1) * pitch + x / 2;
         let mut weights: [[Vec<f32>; 5]; 2] =
             core::array::from_fn(|_| core::array::from_fn(|_| vec![0.0; size]));
         for y in 0..lh {
@@ -270,13 +274,12 @@ pub fn solve_river_flow(bed: &GridView<'_>, cfg: &RiverConfig) -> Result<RiverRe
                 } else {
                     (black, red)
                 };
-                for y in 0..lh {
-                    let first = (color + y) & 1;
-                    let count = (lw - first).div_ceil(2);
-                    let i = packed(first, y);
-                    let west = i + first - 1;
+                for parity in 0..2 {
+                    let i = packed(0, parity);
+                    let west = i + (color ^ parity) - 1;
+                    let north = packed(0, 1 - parity) - (1 - parity) * pitch;
                     let neighbors =
-                        [i - pitch, i + pitch, west, west + 1].map(|j| &source[j..j + count]);
+                        [north, north + pitch, west, west + 1].map(|j| &source[j..j + count]);
                     let coefficients = planes.each_ref().map(|p| &p[i..i + count]);
                     crate::simd::sor(&mut out[i..i + count], neighbors, coefficients);
                 }
@@ -300,7 +303,6 @@ pub fn solve_river_flow(bed: &GridView<'_>, cfg: &RiverConfig) -> Result<RiverRe
     let mut vx = vec![0.0f32; len];
     let mut vz = vec![0.0f32; len];
     let mut foam = vec![0.0f32; len];
-    let mut rgba16f = Vec::with_capacity(len * 8);
     let mut speed_sum = 0.0f64;
     let mut wet_n = 0usize;
     let mut max_speed = 0.0f32;
@@ -334,11 +336,6 @@ pub fn solve_river_flow(bed: &GridView<'_>, cfg: &RiverConfig) -> Result<RiverRe
             } else {
                 foam[idx] = if obstacle_mask[idx] == 1 { 0.85 } else { 0.0 };
             }
-
-            rgba16f.extend_from_slice(&f32_to_f16(vx[idx]).to_le_bytes());
-            rgba16f.extend_from_slice(&f32_to_f16(vz[idx]).to_le_bytes());
-            rgba16f.extend_from_slice(&f32_to_f16(foam[idx]).to_le_bytes());
-            rgba16f.extend_from_slice(&f32_to_f16(psi[idx]).to_le_bytes());
         }
     }
 
@@ -348,6 +345,7 @@ pub fn solve_river_flow(bed: &GridView<'_>, cfg: &RiverConfig) -> Result<RiverRe
         0.0
     };
 
+    let rgba16f = rgba16f([&vx, &vz, &foam, &psi]);
     Ok(RiverResult {
         width: bed.width,
         height: bed.height,

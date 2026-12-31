@@ -5,7 +5,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::f64::consts::TAU;
 
-use crate::grid::{f32_to_f16, GridView};
+use crate::grid::{rgba16f, GridView};
 use crate::HydroError;
 
 /// Configuration for [`bake_eikonal_shoal`].
@@ -114,22 +114,32 @@ pub fn bake_eikonal_shoal(
 
     let mut index = vec![1.0f64; len];
     let mut gain = vec![1.0f32; len];
-    for j in 0..h {
-        for i in 0..w {
-            let idx = j * w + i;
-            if !bed.is_valid(idx) {
-                continue;
-            }
-            let depth = water_level_m - bed.values[idx];
-            if depth <= 0.0 {
-                continue;
-            }
-            let (k, g) = airy_fixed_frequency(depth.max(0.18), k0);
-            let wt = smoothstep(0.01, 0.36, depth);
-            index[idx] = 1.0 + f64::from(wt * ((k / k0).min(1.48) - 1.0));
-            gain[idx] =
-                (1.0 + (g * (0.34 + 0.66 * smoothstep(0.05, 0.35, depth)) - 1.0)).clamp(0.40, 1.45);
+    let dispersion = |idx: usize, n: &mut f64, amplitude: &mut f32| {
+        if !bed.is_valid(idx) {
+            return;
         }
+        let depth = water_level_m - bed.values[idx];
+        if depth <= 0.0 {
+            return;
+        }
+        let (k, g) = airy_fixed_frequency(depth.max(0.18), k0);
+        let wt = smoothstep(0.01, 0.36, depth);
+        *n = 1.0 + f64::from(wt * ((k / k0).min(1.48) - 1.0));
+        *amplitude =
+            (1.0 + (g * (0.34 + 0.66 * smoothstep(0.05, 0.35, depth)) - 1.0)).clamp(0.40, 1.45);
+    };
+    #[cfg(feature = "parallel")]
+    {
+        use rayon::prelude::*;
+        (&mut index, &mut gain)
+            .into_par_iter()
+            .enumerate()
+            .with_min_len(2048)
+            .for_each(|(i, (n, g))| dispersion(i, n, g));
+    }
+    #[cfg(not(feature = "parallel"))]
+    for i in 0..len {
+        dispersion(i, &mut index[i], &mut gain[i]);
     }
 
     // Seed upwind edges to the incoming plane wave.
@@ -229,7 +239,6 @@ pub fn bake_eikonal_shoal(
     let half_inv_dz = (0.5 * inv_cz) as f32;
     let mut ddelay_dx = vec![0.0f32; len];
     let mut ddelay_dz = vec![0.0f32; len];
-    let mut rgba16f = Vec::with_capacity(len * 8);
 
     for j in 0..h {
         for i in 0..w {
@@ -242,14 +251,10 @@ pub fn bake_eikonal_shoal(
             let ddz = ((delay_m[zd] - delay_m[zu]) * half_inv_dz).clamp(-0.65, 0.65);
             ddelay_dx[a] = ddx;
             ddelay_dz[a] = ddz;
-
-            rgba16f.extend_from_slice(&f32_to_f16(delay_m[a]).to_le_bytes());
-            rgba16f.extend_from_slice(&f32_to_f16(ddx).to_le_bytes());
-            rgba16f.extend_from_slice(&f32_to_f16(ddz).to_le_bytes());
-            rgba16f.extend_from_slice(&f32_to_f16(gain[a]).to_le_bytes());
         }
     }
 
+    let rgba16f = rgba16f([&delay_m, &ddelay_dx, &ddelay_dz, &gain]);
     Ok(EikonalResult {
         width: bed.width,
         height: bed.height,

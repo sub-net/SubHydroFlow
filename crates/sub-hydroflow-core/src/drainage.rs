@@ -97,6 +97,47 @@ fn step_cell(w: usize, h: usize, i: usize, d: usize) -> Option<usize> {
     (r < h && c < w).then(|| r * w + c)
 }
 
+// A non-outlet always has a complete, valid 3x3 neighbourhood.
+#[inline]
+fn interior_neighbors(i: usize, w: usize) -> [usize; 8] {
+    [
+        i + 1,
+        i + w + 1,
+        i + w,
+        i + w - 1,
+        i - 1,
+        i - w - 1,
+        i - w,
+        i - w + 1,
+    ]
+}
+
+#[inline]
+fn borders_missing(dem: &GridView<'_>, i: usize) -> bool {
+    let w = dem.width as usize;
+    i < w
+        || i >= dem.values.len() - w
+        || i.is_multiple_of(w)
+        || i % w == w - 1
+        || interior_neighbors(i, w).iter().any(|&j| !dem.is_valid(j))
+}
+
+// Microclimate only needs the fill, without flow routing or terrain derivatives.
+pub(crate) fn depression_depth(dem: &GridView<'_>) -> Result<Vec<f32>, HydroError> {
+    let outlets: Vec<_> = (0..dem.values.len())
+        .map(|i| dem.is_valid(i) && borders_missing(dem, i))
+        .collect();
+    let mut filled = priority_flood_serial(dem, &outlets, 0.0)?;
+    for (i, z) in filled.iter_mut().enumerate() {
+        *z = if dem.is_valid(i) {
+            (*z - dem.values[i]).max(0.0)
+        } else {
+            f32::NAN
+        };
+    }
+    Ok(filled)
+}
+
 /// Improved Priority-Flood (`O(m lg m)` heap operations using a plain FIFO queue for pits).
 fn priority_flood_serial(
     dem: &GridView<'_>,
@@ -218,7 +259,9 @@ fn priority_flood_tiled(
                     continue;
                 };
                 if label[j] != u32::MAX {
-                    if label[i] != label[j] {
+                    // The first endpoint visited labels an unclaimed neighbour
+                    // itself, so different labels are visible from both ends.
+                    if i < j && label[i] != label[j] {
                         edges.push((
                             label[i].min(label[j]),
                             label[i].max(label[j]),
@@ -240,8 +283,7 @@ fn priority_flood_tiled(
                 }
             }
         }
-        // Contacts can first appear after the lower-numbered seed was processed.
-        // Record each undirected edge regardless of discovery order.
+        // Keep only the lowest saddle for each pair of catchments.
         edges.sort_unstable();
         edges.dedup_by_key(|e| (e.0, e.1));
         Tile {
@@ -273,10 +315,17 @@ fn priority_flood_tiled(
     for (id, t) in tiles.into_iter().enumerate() {
         let (x, y, tw, _) = bounds(id);
         let remap = |a| if a == 0 || a == u32::MAX { a } else { base + a };
-        for (i, &node) in t.label.iter().enumerate() {
-            let j = (y + i / tw) * w + x + i % tw;
-            labels[j] = remap(node);
-            filled[j] = t.fill[i];
+        for (r, (nodes, heights)) in t
+            .label
+            .chunks_exact(tw)
+            .zip(t.fill.chunks_exact(tw))
+            .enumerate()
+        {
+            let j = (y + r) * w + x;
+            filled[j..j + tw].copy_from_slice(heights);
+            for (dst, &node) in labels[j..j + tw].iter_mut().zip(nodes) {
+                *dst = remap(node);
+            }
         }
         for (a, b, k) in t.edges {
             connect(remap(a), remap(b), k);
@@ -352,13 +401,7 @@ fn route_d8_and_flats(dem: &GridView<'_>, filled: &[f32], outlets: &[bool]) -> V
         }
         if !outlets[i] {
             let mut steepest = 0.0f64;
-            for d in 0..8 {
-                let Some(j) = step_cell(w, h, i, d) else {
-                    continue;
-                };
-                if !dem.is_valid(j) {
-                    continue;
-                }
+            for (d, j) in interior_neighbors(i, w).into_iter().enumerate() {
                 let dist = if d % 2 == 0 {
                     if d == 0 || d == 4 {
                         dx
@@ -375,7 +418,13 @@ fn route_d8_and_flats(dem: &GridView<'_>, filled: &[f32], outlets: &[bool]) -> V
                 }
             }
         }
-        if outlets[i] || dir[i] != D8_OUTLET {
+        // Only cells touching an equal-height neighbour can seed a flat.
+        if outlets[i]
+            || (dir[i] != D8_OUTLET
+                && interior_neighbors(i, w)
+                    .iter()
+                    .any(|&j| filled[i] == filled[j]))
+        {
             queue.push_back(i);
         }
     }
@@ -386,7 +435,7 @@ fn route_d8_and_flats(dem: &GridView<'_>, filled: &[f32], outlets: &[bool]) -> V
             let Some(j) = step_cell(w, h, i, d) else {
                 continue;
             };
-            if dem.is_valid(j) && !outlets[j] && dir[j] == D8_OUTLET && filled[j] == filled[i] {
+            if dir[j] == D8_OUTLET && !outlets[j] && filled[j] == filled[i] {
                 dir[j] = ((d + 4) % 8) as u8;
                 queue.push_back(j);
             }
@@ -399,7 +448,7 @@ fn route_d8_and_flats(dem: &GridView<'_>, filled: &[f32], outlets: &[bool]) -> V
 /// Tarboton D-infinity angle (radians CCW from East in `[0, 2*PI)`) and neighbor split.
 fn dinf_cell(dem: &GridView<'_>, filled: &[f32], i: usize) -> (f64, Option<(usize, usize, f64)>) {
     let w = dem.width as usize;
-    let h = dem.height as usize;
+    let neighbors = interior_neighbors(i, w);
     let d1 = f64::from(dem.cell_size_x_m);
     let d2 = f64::from(dem.cell_size_y_m);
     let e0 = f64::from(filled[i]);
@@ -417,25 +466,22 @@ fn dinf_cell(dem: &GridView<'_>, filled: &[f32], i: usize) -> (f64, Option<(usiz
     ];
     let signs: [f64; 8] = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0];
 
+    let diag = libm::hypot(d1, d2);
     let mut best_slope = 0.0f64;
     let mut best_angle = f64::NAN;
     let mut best_split = None;
 
     for (k, &(n1_dir, n2_dir, l1, l2, af)) in facets.iter().enumerate() {
-        let Some(n1) = step_cell(w, h, i, n1_dir) else {
-            continue;
-        };
-        let Some(n2) = step_cell(w, h, i, n2_dir) else {
-            continue;
-        };
-        if !dem.is_valid(n1) || !dem.is_valid(n2) {
-            continue;
-        }
+        let n1 = neighbors[n1_dir];
+        let n2 = neighbors[n2_dir];
         let e1 = f64::from(filled[n1]);
         let e2 = f64::from(filled[n2]);
+        if e1 >= e0 && e2 >= e0 {
+            continue;
+        }
         let s1 = (e0 - e1) / l1;
         let s2 = (e1 - e2) / l2;
-        let diag = libm::hypot(l1, l2);
+
         let r_max = if l1 == l2 {
             FRAC_PI_4
         } else {
@@ -494,31 +540,53 @@ pub fn analyze_drainage(
     let mut slope_pct = vec![f32::NAN; len];
     let mut aspect_deg = vec![f32::NAN; len];
 
-    for r in 0..h {
-        for c in 0..w {
-            let i = r * w + c;
-            if !dem.is_valid(i) {
-                continue;
-            }
-            let borders_missing =
-                (0..8).any(|d| step_cell(w, h, i, d).is_none_or(|j| !dem.is_valid(j)));
-            edge_nodata[i] = u8::from(borders_missing);
-            outlets[i] = borders_missing || outlets_mask.is_some_and(|m| m[i]);
-
-            let dz_de = dem.horn_derivative(r, c, false);
-            let dz_ds = dem.horn_derivative(r, c, true);
-            let slope = libm::hypot(dz_de, dz_ds);
-            slope_rad[i] = libm::atan(slope) as f32;
-            slope_pct[i] = (100.0 * slope) as f32;
-            if slope > 0.0 {
-                // Compass azimuth clockwise from North for steepest downslope vector (-dz_de, -dz_ds).
-                let dz_dn = -dz_ds;
-                let deg = wrap_pos(libm::atan2(-dz_de, -dz_dn).to_degrees(), 360.0);
-                aspect_deg[i] = deg as f32;
-            } else {
-                aspect_deg[i] = f32::NAN;
-            }
+    let terrain = |i: usize,
+                   edge: &mut u8,
+                   outlet: &mut bool,
+                   rad: &mut f32,
+                   pct: &mut f32,
+                   aspect: &mut f32| {
+        if !dem.is_valid(i) {
+            return;
         }
+        let missing = borders_missing(dem, i);
+        *edge = u8::from(missing);
+        *outlet = missing || outlets_mask.is_some_and(|m| m[i]);
+        let dz_de = dem.horn_derivative(i / w, i % w, false);
+        let dz_ds = dem.horn_derivative(i / w, i % w, true);
+        let slope = libm::hypot(dz_de, dz_ds);
+        *rad = libm::atan(slope) as f32;
+        *pct = (100.0 * slope) as f32;
+        if slope > 0.0 {
+            // Compass azimuth clockwise from North.
+            *aspect = wrap_pos(libm::atan2(-dz_de, dz_ds).to_degrees(), 360.0) as f32;
+        }
+    };
+    #[cfg(feature = "parallel")]
+    {
+        use rayon::prelude::*;
+        (
+            &mut edge_nodata,
+            &mut outlets,
+            &mut slope_rad,
+            &mut slope_pct,
+            &mut aspect_deg,
+        )
+            .into_par_iter()
+            .enumerate()
+            .with_min_len(4096)
+            .for_each(|(i, (e, o, r, p, a))| terrain(i, e, o, r, p, a));
+    }
+    #[cfg(not(feature = "parallel"))]
+    for i in 0..len {
+        terrain(
+            i,
+            &mut edge_nodata[i],
+            &mut outlets[i],
+            &mut slope_rad[i],
+            &mut slope_pct[i],
+            &mut aspect_deg[i],
+        );
     }
 
     let filled = if cfg.tile_size > 0 {
@@ -543,11 +611,7 @@ pub fn analyze_drainage(
         depression_volume_m3 += f64::from(d_depth) * area;
         let dir = d8_dir[i];
         if dir < 8 {
-            if let Some(j) = step_cell(w, h, i, dir as usize) {
-                if dem.is_valid(j) {
-                    incoming[j] += 1;
-                }
-            }
+            incoming[interior_neighbors(i, w)[dir as usize]] += 1;
         }
     }
 
@@ -567,18 +631,13 @@ pub fn analyze_drainage(
     while cursor < order.len() {
         let i = order[cursor];
         cursor += 1;
-        let s_rad = f64::from(slope_rad[i]).max(FLAT_FLOOR_RAD);
-        twi[i] = libm::log((flow_acc_f64[i] / dx) / libm::tan(s_rad)) as f32;
         let dir = d8_dir[i];
         if dir < 8 {
-            if let Some(j) = step_cell(w, h, i, dir as usize) {
-                if dem.is_valid(j) {
-                    flow_acc_f64[j] += flow_acc_f64[i];
-                    incoming[j] -= 1;
-                    if incoming[j] == 0 {
-                        order.push(j);
-                    }
-                }
+            let j = interior_neighbors(i, w)[dir as usize];
+            flow_acc_f64[j] += flow_acc_f64[i];
+            incoming[j] -= 1;
+            if incoming[j] == 0 {
+                order.push(j);
             }
         }
     }
@@ -589,58 +648,90 @@ pub fn analyze_drainage(
     let mut subbasin_id = vec![u32::MAX; len];
     for &i in order.iter().rev() {
         let dir = d8_dir[i];
-        if dir < 8 {
-            if let Some(j) = step_cell(w, h, i, dir as usize) {
-                if dem.is_valid(j) {
-                    subbasin_id[i] = subbasin_id[j];
-                    continue;
-                }
-            }
-        }
-        subbasin_id[i] = i as u32;
+        subbasin_id[i] = if dir < 8 {
+            subbasin_id[interior_neighbors(i, w)[dir as usize]]
+        } else {
+            i as u32
+        };
     }
 
     let mut divide_mask = vec![0u8; len];
-    for &i in &order {
-        let is_div = (0..8).step_by(2).any(|d| {
+    let finish = |i: usize, divide: &mut u8, wetness: &mut f32| {
+        if !dem.is_valid(i) {
+            return;
+        }
+        let s_rad = f64::from(slope_rad[i]).max(FLAT_FLOOR_RAD);
+        *wetness = libm::log((flow_acc_f64[i] / dx) / libm::tan(s_rad)) as f32;
+        *divide = u8::from((0..8).step_by(2).any(|d| {
             step_cell(w, h, i, d)
                 .filter(|&j| dem.is_valid(j))
                 .is_some_and(|j| subbasin_id[i] != subbasin_id[j])
-        });
-        divide_mask[i] = u8::from(is_div);
+        }));
+    };
+    #[cfg(feature = "parallel")]
+    {
+        use rayon::prelude::*;
+        (&mut divide_mask, &mut twi)
+            .into_par_iter()
+            .enumerate()
+            .with_min_len(4096)
+            .for_each(|(i, (d, t))| finish(i, d, t));
+    }
+    #[cfg(not(feature = "parallel"))]
+    for i in 0..len {
+        finish(i, &mut divide_mask[i], &mut twi[i]);
     }
 
     let mut dinf_angle_rad = vec![f32::NAN; len];
     let mut dinf_flow_acc_m2 = vec![f32::NAN; len];
     if cfg.compute_dinf {
-        let mut dinf_acc = vec![0.0f64; len];
-        let mut dinf_in = vec![0u16; len];
-        let mut dinf_links: Vec<Option<(usize, usize, f64)>> = vec![None; len];
+        // The solver cap fits in u32. Use a sentinel for sinks and store the
+        // full f64 split, keeping each link at 16 bytes.
+        let mut dinf_links = vec![(u32::MAX, u32::MAX, 0.0f64); len];
+        let route = |i: usize, angle: &mut f32, link: &mut (u32, u32, f64)| {
+            let dir = d8_dir[i];
+            if dir >= 8 {
+                return;
+            }
+            let j = interior_neighbors(i, w)[dir as usize];
+            // Equal-height D8 receivers were assigned by the flat BFS, so
+            // there is no descending facet to evaluate.
+            if filled[j] < filled[i] {
+                let (ang, split) = dinf_cell(dem, &filled, i);
+                *angle = ang as f32;
+                if let Some((a, b, weight)) = split {
+                    *link = (a as u32, b as u32, weight);
+                    return;
+                }
+            }
+            *link = (j as u32, j as u32, 1.0);
+        };
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            (&mut dinf_angle_rad, &mut dinf_links)
+                .into_par_iter()
+                .enumerate()
+                .with_min_len(4096)
+                .for_each(|(i, (angle, link))| route(i, angle, link));
+        }
+        #[cfg(not(feature = "parallel"))]
         for i in 0..len {
-            if !dem.is_valid(i) {
+            route(i, &mut dinf_angle_rad[i], &mut dinf_links[i]);
+        }
+
+        let mut dinf_acc = vec![area; len];
+        // At most eight neighbouring cells can contribute.
+        let mut dinf_in = incoming;
+        for &(a, b, weight) in &dinf_links {
+            if a == u32::MAX {
                 continue;
             }
-            dinf_acc[i] = area;
-            if outlets[i] {
-                continue;
+            if weight > 0.0 {
+                dinf_in[a as usize] += 1;
             }
-            let (ang, split) = dinf_cell(dem, &filled, i);
-            dinf_angle_rad[i] = ang as f32;
-            if let Some((n1, n2, w1)) = split {
-                dinf_links[i] = Some((n1, n2, w1));
-                if w1 > 0.0 {
-                    dinf_in[n1] += 1;
-                }
-                if w1 < 1.0 {
-                    dinf_in[n2] += 1;
-                }
-            } else if d8_dir[i] < 8 {
-                if let Some(j) = step_cell(w, h, i, d8_dir[i] as usize) {
-                    if dem.is_valid(j) {
-                        dinf_links[i] = Some((j, j, 1.0));
-                        dinf_in[j] += 1;
-                    }
-                }
+            if weight < 1.0 {
+                dinf_in[b as usize] += 1;
             }
         }
         // Flat receivers can precede their contributors in either raster or height order.
@@ -650,8 +741,9 @@ pub fn analyze_drainage(
         while cursor < order.len() {
             let i = order[cursor];
             cursor += 1;
-            if let Some((a, b, weight)) = dinf_links[i] {
-                for (j, fraction) in [(a, weight), (b, 1.0 - weight)] {
+            let (a, b, weight) = dinf_links[i];
+            if a != u32::MAX {
+                for (j, fraction) in [(a as usize, weight), (b as usize, 1.0 - weight)] {
                     if fraction > 0.0 {
                         dinf_acc[j] += fraction * dinf_acc[i];
                         dinf_in[j] -= 1;

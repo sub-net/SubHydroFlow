@@ -33,7 +33,7 @@ pub use drainage::{
 };
 pub use eikonal::{airy_fixed_frequency, bake_eikonal_shoal, EikonalConfig, EikonalResult};
 pub use grid::{
-    downsample_dem, f16_to_f32, f32_to_f16, parse_sgp1_grid_meta, GridView, OwnedGrid,
+    downsample_dem, f16_to_f32, f32_to_f16, pack_f16, parse_sgp1_grid_meta, GridView, OwnedGrid,
     Sgp1HeaderView, SubgridArea, DEFAULT_NODATA_BITS, MAX_CELLS, MAX_SOLVER_CELLS,
 };
 pub use microclimate::{

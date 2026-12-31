@@ -668,13 +668,7 @@ fn cmd_bench(args: &[String]) {
         black_box(crc32c(black_box(&bytes)));
         record("crc32c_4mib", start);
         let start = Instant::now();
-        black_box(
-            big.values
-                .iter()
-                .copied()
-                .map(f32_to_f16)
-                .collect::<Vec<_>>(),
-        );
+        black_box(pack_f16(&big.values));
         record("f16_pack_1024", start);
     }
 

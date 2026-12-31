@@ -76,6 +76,32 @@ macro_rules! dispatch {
     }};
 }
 
+fn half_scalar(out: &mut [u16], input: &[f32]) {
+    for (dst, &x) in out.iter_mut().zip(input) {
+        *dst = crate::f32_to_f16(x);
+    }
+}
+
+pub(crate) fn half(out: &mut [u16], input: &[f32]) {
+    assert_eq!(input.len(), out.len());
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    // SAFETY: check the conversion and NaN handling features for each path.
+    // The kernels only read and write complete, equal-length chunks.
+    unsafe {
+        if available!("avx512f")
+            && available!("avx512bw")
+            && available!("avx512vl")
+            && available!("gfni")
+        {
+            return x86::half_wide(out, input);
+        }
+        if available!("avx2") && available!("f16c") {
+            return x86::half_avx(out, input);
+        }
+    }
+    half_scalar(out, input);
+}
+
 pub(crate) fn slope(out: &mut [f64], a: &[f64], b: &[f64], c: &[f64]) {
     assert!(a.len() == out.len() && b.len() == out.len() && c.len() == out.len());
     dispatch!(slope, slope_scalar, out, a, b, c)
@@ -126,7 +152,10 @@ macro_rules! rows {
                 // bounds every unaligned load/store. Only out is uniquely borrowed.
                 unsafe {
                     let k = $set(scale);
-                    while i + $n <= out.len() {
+                    // Max is idempotent. Cover the tail with a final overlapping
+                    // vector instead of falling back to up to 15 scalar lanes.
+                    while out.len() >= $n && i < out.len() {
+                        i = i.min(out.len() - $n);
                         let a = $load(out.as_ptr().add(i).cast());
                         let b = $load(base.as_ptr().add(i).cast());
                         let v = $load(other.as_ptr().add(i).cast());
@@ -190,6 +219,52 @@ macro_rules! rows {
 
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 mod x86 {
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+    pub(super) fn half_wide(out: &mut [u16], input: &[f32]) {
+        let (src, rest) = input.as_chunks::<16>();
+        let (dst, tail) = out.as_chunks_mut::<16>();
+        for (x, y) in src.iter().zip(dst) {
+            // SAFETY: full unaligned arrays of 16 f32 and 16 u16 respectively.
+            unsafe {
+                let v = _mm512_loadu_ps(x.as_ptr());
+                let h = _mm512_cvtps_ph::<0>(v);
+                let nan = _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(v, v);
+                // Keep only bit 7 of each high byte, XOR in the canonical
+                // quiet NaN exponent/mantissa and zero all low bytes.
+                let canonical = _mm256_maskz_gf2p8affine_epi64_epi8::<0x7e>(
+                    0xaaaa_aaaa,
+                    h,
+                    _mm256_set1_epi64x(0x80),
+                );
+                _mm256_storeu_si256(
+                    y.as_mut_ptr().cast(),
+                    _mm256_mask_mov_epi16(h, nan, canonical),
+                );
+            }
+        }
+        half_scalar(tail, rest);
+    }
+
+    #[target_feature(enable = "avx2,f16c")]
+    pub(super) fn half_avx(out: &mut [u16], input: &[f32]) {
+        let (src, rest) = input.as_chunks::<8>();
+        let (dst, tail) = out.as_chunks_mut::<8>();
+        for (x, y) in src.iter().zip(dst) {
+            // SAFETY: full unaligned arrays of eight f32 and eight u16.
+            unsafe {
+                let v = _mm256_loadu_ps(x.as_ptr());
+                let nan = _mm256_cmp_ps::<_CMP_UNORD_Q>(v, v);
+                let canonical = _mm256_or_ps(
+                    _mm256_and_ps(v, _mm256_set1_ps(-0.0)),
+                    _mm256_set1_ps(f32::NAN),
+                );
+                let h = _mm256_cvtps_ph::<0>(_mm256_blendv_ps(v, canonical, nan));
+                _mm_storeu_si128(y.as_mut_ptr().cast(), h);
+            }
+        }
+        half_scalar(tail, rest);
+    }
+
     // Eight independent HLL faces. Mask dry and supercritical lanes before
     // choosing the upwind or intermediate flux, avoiding 0/0 on dry faces.
     #[target_feature(enable = "avx512f")]
@@ -436,6 +511,37 @@ mod simd_parity {
     use super::*;
     use alloc::vec;
     use alloc::vec::Vec;
+
+    #[test]
+    fn half_rounding_nan_sign_and_tails() {
+        let mut input = vec![0.0];
+        for bits in 0..=u16::MAX {
+            let v = crate::f16_to_f32(bits);
+            input.extend([v, v.next_up(), v.next_down()]);
+        }
+        for i in 0..65536u32 {
+            input.push(f32::from_bits(i.wrapping_mul(0x9e37_79b9)));
+        }
+        input.extend([
+            f32::from_bits(0xff80_0001),
+            f32::from_bits(0x7fbf_ffff),
+            65520.0,
+        ]);
+        let input = &input[1..];
+        let reference: Vec<_> = input.iter().copied().map(crate::f32_to_f16).collect();
+        let mut dst = vec![0; input.len() + 1];
+        let dst = &mut dst[1..];
+        half(dst, input);
+        assert_eq!(dst, reference);
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+        if available!("avx2") && available!("f16c") {
+            // SAFETY: features checked above, buffers have equal lengths.
+            unsafe {
+                x86::half_avx(dst, input);
+            }
+            assert_eq!(dst, reference);
+        }
+    }
 
     #[test]
     fn unaligned_rows_and_tails() {

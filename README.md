@@ -19,7 +19,9 @@
 Rust 1.89 or newer is required for stable AVX-512 intrinsics. The CLI enables
 `std`, `simd` and Rayon by default. On x86-64 we dispatch row kernels to
 AVX-512F, AVX2, SSE4.1 or SSE2. Eight-face HLL batches use AVX-512F.
-CRC32C uses SSE4.2 and folds long inputs with PCLMULQDQ. Bare-metal builds
+CRC32C uses SSE4.2 with PCLMULQDQ or AVX-512 VPCLMULQDQ folding on long
+inputs, and the CRC extension on AArch64. Binary16 packing uses AVX2/F16C
+or AVX-512F/BW/VL with GFNI to preserve signed canonical NaNs. Bare-metal builds
 select features at compile time. AArch64 NEON and wasm32 SIMD128 accelerate
 the same row operations. Disable `simd` for the unsafe-free scalar core.
 
@@ -40,7 +42,9 @@ timesteps, subgrid areas and Green-Ampt infiltration.
 Run `sub-hydroflow bench --json --original` for the five original workloads.
 Omit `--original` to include a moving wet front, nodata, tiled 512 and 1024
 grids, CRC32C and half-float packing. The original SWE case starts at rest.
-Use the wet-front case to measure changing interface fluxes.
+The solver reuses unchanged unforced steps at the same timestep. The moving
+front is a closed channel with identical rows, so one row represents the
+whole grid. Both cases retain the 2D CFL limit and full raster volume sums.
 
 Parity tests require identical CRCs, filled elevation bits and row results.
 HLL faces allow 1e-13 times the greater of one and the absolute reference

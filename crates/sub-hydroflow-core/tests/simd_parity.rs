@@ -67,3 +67,52 @@ fn wet_front_crosses_reconstruction_tile_with_nodata_and_rain() {
     assert!(result.depth_m[256 + 267].is_nan());
     assert!(result.depth_m[256 + 267 * 4] > 0.01);
 }
+
+#[test]
+fn unforced_shortcuts_match_full_two_dimensional_steps() {
+    // A single zero-rain interval requests the same forcing and end time
+    // through the general path, including the shortened last step.
+    let mut dem = synthetic::bumpy_lake_dem(37, 9, 1.0);
+    dem.cell_size_y_m = 0.375;
+    for channel in [false, true] {
+        if channel {
+            for (i, z) in dem.values.iter_mut().enumerate() {
+                *z = ((i % 37) % 7) as f32 * 0.02;
+            }
+        }
+        let init = dem
+            .values
+            .iter()
+            .enumerate()
+            .map(|(i, &z)| {
+                if channel {
+                    if i % 37 < 19 {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                } else {
+                    5.0 - f64::from(z)
+                }
+            })
+            .collect();
+        let mut cfg = SweConfig {
+            initial_depth_m: Some(init),
+            boundary: BoundaryMode::ClosedReflective,
+            duration_s: 1.013,
+            ..Default::default()
+        };
+        let fast = simulate_swe(&dem.as_view(), &cfg).unwrap();
+        cfg.hyetograph.push(HyetographStep {
+            duration_s: cfg.duration_s,
+            rainfall_mm_h: 0.0,
+        });
+        let full = simulate_swe(&dem.as_view(), &cfg).unwrap();
+        assert_eq!(fast.steps, full.steps);
+        assert_eq!(fast.simulated_s, full.simulated_s);
+        assert_eq!(fast.total_final_m3, full.total_final_m3);
+        assert_eq!(fast.depth_m, full.depth_m);
+        assert_eq!(fast.vel_x_ms, full.vel_x_ms);
+        assert_eq!(fast.vel_y_ms, full.vel_y_ms);
+    }
+}

@@ -576,6 +576,26 @@ pub fn simulate_swe(dem: &GridView<'_>, cfg: &SweConfig) -> Result<SweResult, Hy
         }
     }
 
+    let unforced = cfg.hyetograph.is_empty()
+        && cfg.rainfall_mm_h == 0.0
+        && cfg.infiltration_mm_h == 0.0
+        && cfg.green_ampt.is_none();
+    // In a closed, uniform channel with identical cross sections the transverse
+    // slopes and normal velocities stay zero. Every transverse face (including
+    // the two walls) then has zero residual. Advance one row with the same
+    // 2D CFL and donor limiter. Sum budgets in full raster order at both ends.
+    let repeated = unforced
+        && cfg.boundary == BoundaryMode::ClosedReflective
+        && cfg.subgrid.is_none()
+        && h > 1
+        && (w..len).all(|i| {
+            valid[i] == valid[i - w]
+                && z[i].to_bits() == z[i - w].to_bits()
+                && depth[i].to_bits() == depth[i - w].to_bits()
+        });
+    let h = if repeated { 1 } else { h };
+    let len = w * h;
+
     // Stream one row tile at a time. Only the previous southern faces
     // and one eastern face are live across reconstruction boundaries.
     let mut south = vec![None; w];
@@ -610,10 +630,10 @@ pub fn simulate_swe(dem: &GridView<'_>, cfg: &SweConfig) -> Result<SweResult, Hy
 
     while t_s < total_s - 1e-12 && steps < cfg.max_steps {
         let (rain_ms, until_bound) = cfg.rainfall_at(t_s, total_s);
-        crate::simd::velocity(&mut vx, &depth, &qx);
-        crate::simd::velocity(&mut vy, &depth, &qy);
+        crate::simd::velocity(&mut vx, &depth[..len], &qx[..len]);
+        crate::simd::velocity(&mut vy, &depth[..len], &qy[..len]);
         let mut min_dt = MAX_DT_S.min(until_bound).max(1e-9);
-        for (r, &rh) in row_h.iter().enumerate() {
+        for (r, &rh) in row_h[..h].iter().enumerate() {
             for (c, &cw) in col_w.iter().enumerate() {
                 let i = r * w + c;
                 eta[i] = depth[i] + z[i];
@@ -642,7 +662,7 @@ pub fn simulate_swe(dem: &GridView<'_>, cfg: &SweConfig) -> Result<SweResult, Hy
         flux.outgoing.fill(0.0);
         south.fill(None);
         // 1. MUSCL slope-limited reconstruction + well-balanced Hancock half-step predictor.
-        for (r, &dy) in row_h.iter().enumerate() {
+        for (r, &dy) in row_h[..h].iter().enumerate() {
             let mut left = None;
             for start in (0..w).step_by(TILE) {
                 let end = (start + TILE).min(w);
@@ -811,7 +831,8 @@ pub fn simulate_swe(dem: &GridView<'_>, cfg: &SweConfig) -> Result<SweResult, Hy
         for (face, &dx) in south.iter().zip(&col_w) {
             flux.face(*face, None, dt * dx, true, cfg.boundary);
         }
-        total_outflow_m3 += flux.apply(&depth, &area, &mut d_h);
+        let outflow = flux.apply(&depth, &area, &mut d_h);
+        total_outflow_m3 += outflow;
 
         // 4. Corrector update + rainfall + Green-Ampt infiltration + semi-implicit Manning friction.
         let const_infil_ms = cfg.infiltration_mm_h / 3_600_000.0;
@@ -822,6 +843,7 @@ pub fn simulate_swe(dem: &GridView<'_>, cfg: &SweConfig) -> Result<SweResult, Hy
             )
         });
 
+        let mut unchanged = unforced && outflow == 0.0;
         for i in 0..len {
             if !valid[i] || area[i] <= 0.0 {
                 continue;
@@ -863,6 +885,11 @@ pub fn simulate_swe(dem: &GridView<'_>, cfg: &SweConfig) -> Result<SweResult, Hy
                 }
             }
 
+            if unchanged {
+                unchanged = depth[i].to_bits() == h_next.to_bits()
+                    && qx[i].to_bits() == qx_next.to_bits()
+                    && qy[i].to_bits() == qy_next.to_bits();
+            }
             depth[i] = h_next;
             qx[i] = qx_next;
             qy[i] = qy_next;
@@ -875,8 +902,28 @@ pub fn simulate_swe(dem: &GridView<'_>, cfg: &SweConfig) -> Result<SweResult, Hy
         }
         t_s += dt;
         steps += 1;
+        // An identical state with identical forcing gives the same CFL limit
+        // and residuals. Preserve the exact clock additions and recompute any
+        // shortened last step (a different dt can change rounding).
+        while unchanged && steps < cfg.max_steps && t_s < total_s - 1e-12 && total_s - t_s >= dt {
+            if t_s + dt <= t_s {
+                return Err(HydroError::InvalidParameter(
+                    "timestep below time resolution",
+                ));
+            }
+            t_s += dt;
+            steps += 1;
+        }
     }
 
+    let len = dem.values.len();
+    if repeated {
+        for field in [&mut depth, &mut qx, &mut qy] {
+            for i in (w..len).step_by(w) {
+                field.copy_within(..w, i);
+            }
+        }
+    }
     let mut depth_m = vec![f32::NAN; len];
     let mut vel_x_ms = vec![f32::NAN; len];
     let mut vel_y_ms = vec![f32::NAN; len];
