@@ -1,0 +1,26 @@
+[package]
+name = "sub-hydroflow-core"
+description = "Pure-Rust no_std + alloc terrain hydrology, MUSCL-Hancock 2D SWE, horizon/SVF microclimate, river flowmap, and Eikonal shoaling library"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["hydrology", "shallow-water", "dem", "svf", "no-std"]
+categories = ["algorithms", "science", "no-std"]
+
+[lib]
+path = "src/lib.rs"
+crate-type = ["lib"]
+
+[features]
+default = []
+std = []
+simd = []
+parallel = ["std", "dep:rayon"]
+
+[dependencies]
+libm = "0.2"
+rayon = { version = "1.10", optional = true }

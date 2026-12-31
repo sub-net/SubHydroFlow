@@ -1,0 +1,520 @@
+//! Panic-safe C99 FFI bindings for `sub-hydroflow-core`.
+#![allow(clippy::missing_safety_doc)]
+
+use std::cell::RefCell;
+use std::ffi::{c_char, CString};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::ptr;
+use std::slice;
+
+use sub_hydroflow_core::*;
+
+pub const SUB_HYDROFLOW_OK: i32 = 0;
+pub const SUB_HYDROFLOW_ERR_NULL: i32 = -1;
+pub const SUB_HYDROFLOW_ERR_ARG: i32 = -2;
+pub const SUB_HYDROFLOW_ERR_CODEC: i32 = -3;
+pub const SUB_HYDROFLOW_ERR_MATH: i32 = -4;
+pub const SUB_HYDROFLOW_ERR_PANIC: i32 = -5;
+
+const VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
+const EMPTY_CSTR: &[u8] = b"\0";
+const PANIC_CSTR: &[u8] = b"internal panic\0";
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct SubHydroGridDesc {
+    pub width: u32,
+    pub height: u32,
+    pub origin_x_m: f64,
+    pub origin_y_m: f64,
+    pub cell_size_x_m: f32,
+    pub cell_size_y_m: f32,
+    pub nodata_bits: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct SubHydroBuffer {
+    pub data: *mut u8,
+    pub len: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SubHydroHeaderInfo {
+    pub width: u32,
+    pub height: u32,
+    pub layer_count: u32,
+    pub frame_count: u32,
+    pub payload_len: u64,
+}
+
+enum ErrorSlot {
+    Empty,
+    Static(&'static [u8]),
+    Owned(CString),
+}
+
+thread_local! {
+    static LAST_ERROR: RefCell<ErrorSlot> = const { RefCell::new(ErrorSlot::Empty) };
+    static LAST_CODE: RefCell<i32> = const { RefCell::new(SUB_HYDROFLOW_OK) };
+}
+
+fn clear_error() {
+    let _ = LAST_CODE.try_with(|c| *c.borrow_mut() = SUB_HYDROFLOW_OK);
+    let _ = LAST_ERROR.try_with(|e| *e.borrow_mut() = ErrorSlot::Empty);
+}
+
+fn set_error(code: i32, msg: String) -> i32 {
+    let _ = LAST_CODE.try_with(|c| *c.borrow_mut() = code);
+    let clean = msg.replace('\0', " ");
+    let slot = CString::new(clean)
+        .map(ErrorSlot::Owned)
+        .unwrap_or(ErrorSlot::Static(b"SubHydroFlow FFI error\0"));
+    let _ = LAST_ERROR.try_with(|e| *e.borrow_mut() = slot);
+    code
+}
+
+fn map_err(e: HydroError) -> i32 {
+    let code = match e {
+        HydroError::InvalidMagic
+        | HydroError::UnsupportedVersion(_)
+        | HydroError::CrcMismatch
+        | HydroError::TruncatedInput
+        | HydroError::TrailingBytes
+        | HydroError::AllocationLimit
+        | HydroError::UnalignedOffset
+        | HydroError::InvalidLayerKind(_)
+        | HydroError::InvalidEncoding(_) => SUB_HYDROFLOW_ERR_CODEC,
+        HydroError::DrainageCycle => SUB_HYDROFLOW_ERR_MATH,
+        HydroError::InvalidDimensions
+        | HydroError::InvalidGeoreference
+        | HydroError::LengthMismatch
+        | HydroError::UnsupportedOrientation
+        | HydroError::InvalidParameter(_) => SUB_HYDROFLOW_ERR_ARG,
+    };
+    set_error(code, e.to_string())
+}
+
+fn write_buf(out: *mut SubHydroBuffer, mut vec: Vec<u8>) {
+    vec.shrink_to_fit();
+    let ptr = vec.as_mut_ptr();
+    let len = vec.len();
+    std::mem::forget(vec);
+    unsafe {
+        *out = SubHydroBuffer { data: ptr, len };
+    }
+}
+
+fn run_guarded(f: impl FnOnce() -> i32) -> i32 {
+    clear_error();
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(rc) => rc,
+        Err(_) => {
+            let _ = LAST_CODE.try_with(|c| *c.borrow_mut() = SUB_HYDROFLOW_ERR_PANIC);
+            let _ = LAST_ERROR.try_with(|e| *e.borrow_mut() = ErrorSlot::Static(PANIC_CSTR));
+            SUB_HYDROFLOW_ERR_PANIC
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn sub_hydroflow_version() -> *const c_char {
+    VERSION_CSTR.as_ptr().cast()
+}
+
+#[no_mangle]
+pub extern "C" fn sub_hydroflow_error_code() -> i32 {
+    LAST_CODE
+        .try_with(|c| *c.borrow())
+        .unwrap_or(SUB_HYDROFLOW_OK)
+}
+
+#[no_mangle]
+pub extern "C" fn sub_hydroflow_error() -> *const c_char {
+    LAST_ERROR
+        .try_with(|slot| match &*slot.borrow() {
+            ErrorSlot::Empty => EMPTY_CSTR.as_ptr().cast(),
+            ErrorSlot::Static(s) => s.as_ptr().cast(),
+            ErrorSlot::Owned(c) => c.as_ptr(),
+        })
+        .unwrap_or_else(|_| EMPTY_CSTR.as_ptr().cast())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sub_hydroflow_free(buf: SubHydroBuffer) {
+    if !buf.data.is_null() && buf.len > 0 {
+        unsafe {
+            let _ = Vec::from_raw_parts(buf.data, buf.len, buf.len);
+        }
+    }
+}
+
+unsafe fn grid_from_ffi<'a>(
+    desc: *const SubHydroGridDesc,
+    data: *const f32,
+    len: usize,
+) -> Result<GridView<'a>, i32> {
+    if desc.is_null() || data.is_null() {
+        return Err(set_error(
+            SUB_HYDROFLOW_ERR_NULL,
+            "null pointer argument".into(),
+        ));
+    }
+    let d = *desc;
+    let slice = slice::from_raw_parts(data, len);
+    Ok(GridView {
+        width: d.width,
+        height: d.height,
+        origin_x_m: d.origin_x_m,
+        origin_y_m: d.origin_y_m,
+        cell_size_x_m: d.cell_size_x_m,
+        cell_size_y_m: d.cell_size_y_m,
+        nodata_bits: d.nodata_bits,
+        values: slice,
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sub_hydroflow_drain(
+    desc: *const SubHydroGridDesc,
+    dem: *const f32,
+    dem_len: usize,
+    epsilon_m: f32,
+    out_shf1: *mut SubHydroBuffer,
+) -> i32 {
+    run_guarded(|| {
+        if out_shf1.is_null() {
+            return set_error(SUB_HYDROFLOW_ERR_NULL, "out_shf1 is null".into());
+        }
+        let view = match unsafe { grid_from_ffi(desc, dem, dem_len) } {
+            Ok(v) => v,
+            Err(rc) => return rc,
+        };
+        let res = match analyze_drainage(
+            &view,
+            None,
+            &DrainageConfig {
+                epsilon_m,
+                compute_dinf: true,
+                tile_size: 0,
+            },
+        ) {
+            Ok(r) => r,
+            Err(e) => return map_err(e),
+        };
+        let filled_b = pack_f32_le(&res.filled);
+        let twi_b = pack_f32_le(&res.twi);
+        let hdr = ShfHeader {
+            flags: FLAG_HAS_NODATA | FLAG_USES_DINF,
+            boundary_mode: BoundaryMode::OpenOutflow,
+            width: view.width,
+            height: view.height,
+            layer_count: 2,
+            frame_count: 1,
+            origin_x_m: view.origin_x_m,
+            origin_y_m: view.origin_y_m,
+            cell_size_x_m: view.cell_size_x_m,
+            cell_size_y_m: view.cell_size_y_m,
+            nodata_bits: view.nodata_bits,
+            payload_len: 0,
+        };
+        match encode_shf1(
+            &hdr,
+            &[
+                LayerSlice {
+                    kind: LayerKind::FilledDem,
+                    encoding: LayerEncoding::RawF32,
+                    bytes: &filled_b,
+                },
+                LayerSlice {
+                    kind: LayerKind::Twi,
+                    encoding: LayerEncoding::RawF32,
+                    bytes: &twi_b,
+                },
+            ],
+        ) {
+            Ok(blob) => {
+                write_buf(out_shf1, blob);
+                SUB_HYDROFLOW_OK
+            }
+            Err(e) => map_err(e),
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sub_hydroflow_swe(
+    desc: *const SubHydroGridDesc,
+    dem: *const f32,
+    dem_len: usize,
+    initial_depth_m: *const f64,
+    duration_s: f64,
+    manning_n: f64,
+    closed_walls: i32,
+    out_shf1: *mut SubHydroBuffer,
+) -> i32 {
+    run_guarded(|| {
+        if out_shf1.is_null() {
+            return set_error(SUB_HYDROFLOW_ERR_NULL, "out_shf1 is null".into());
+        }
+        let view = match unsafe { grid_from_ffi(desc, dem, dem_len) } {
+            Ok(v) => v,
+            Err(rc) => return rc,
+        };
+        let init = if initial_depth_m.is_null() {
+            None
+        } else {
+            Some(unsafe { slice::from_raw_parts(initial_depth_m, dem_len) }.to_vec())
+        };
+        let bm = if closed_walls != 0 {
+            BoundaryMode::ClosedReflective
+        } else {
+            BoundaryMode::OpenOutflow
+        };
+        let cfg = SweConfig {
+            duration_s,
+            manning_n,
+            boundary: bm,
+            initial_depth_m: init,
+            ..SweConfig::default()
+        };
+        let res = match simulate_swe(&view, &cfg) {
+            Ok(r) => r,
+            Err(e) => return map_err(e),
+        };
+        let depth_b = pack_f32_le(&res.depth_m);
+        let hdr = ShfHeader {
+            flags: FLAG_HAS_NODATA,
+            boundary_mode: bm,
+            width: view.width,
+            height: view.height,
+            layer_count: 1,
+            frame_count: 1,
+            origin_x_m: view.origin_x_m,
+            origin_y_m: view.origin_y_m,
+            cell_size_x_m: view.cell_size_x_m,
+            cell_size_y_m: view.cell_size_y_m,
+            nodata_bits: view.nodata_bits,
+            payload_len: 0,
+        };
+        match encode_shf1(
+            &hdr,
+            &[LayerSlice {
+                kind: LayerKind::SweDepthM,
+                encoding: LayerEncoding::RawF32,
+                bytes: &depth_b,
+            }],
+        ) {
+            Ok(blob) => {
+                write_buf(out_shf1, blob);
+                SUB_HYDROFLOW_OK
+            }
+            Err(e) => map_err(e),
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sub_hydroflow_microclimate(
+    desc: *const SubHydroGridDesc,
+    dem: *const f32,
+    dem_len: usize,
+    latitude_deg: f64,
+    max_horizon_m: f64,
+    out_shf1: *mut SubHydroBuffer,
+) -> i32 {
+    run_guarded(|| {
+        if out_shf1.is_null() {
+            return set_error(SUB_HYDROFLOW_ERR_NULL, "out_shf1 is null".into());
+        }
+        let view = match unsafe { grid_from_ffi(desc, dem, dem_len) } {
+            Ok(v) => v,
+            Err(rc) => return rc,
+        };
+        let res = match analyze_microclimate(
+            &view,
+            &MicroclimateConfig {
+                latitude_deg,
+                max_horizon_m,
+                use_depression_depth: true,
+            },
+        ) {
+            Ok(r) => r,
+            Err(e) => return map_err(e),
+        };
+        let svf_b = pack_f32_le(&res.svf);
+        let hdr = ShfHeader {
+            flags: FLAG_HAS_NODATA,
+            boundary_mode: BoundaryMode::OpenOutflow,
+            width: view.width,
+            height: view.height,
+            layer_count: 1,
+            frame_count: 1,
+            origin_x_m: view.origin_x_m,
+            origin_y_m: view.origin_y_m,
+            cell_size_x_m: view.cell_size_x_m,
+            cell_size_y_m: view.cell_size_y_m,
+            nodata_bits: view.nodata_bits,
+            payload_len: 0,
+        };
+        match encode_shf1(
+            &hdr,
+            &[LayerSlice {
+                kind: LayerKind::Svf,
+                encoding: LayerEncoding::RawF32,
+                bytes: &svf_b,
+            }],
+        ) {
+            Ok(blob) => {
+                write_buf(out_shf1, blob);
+                SUB_HYDROFLOW_OK
+            }
+            Err(e) => map_err(e),
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sub_hydroflow_river(
+    desc: *const SubHydroGridDesc,
+    bed: *const f32,
+    bed_len: usize,
+    discharge_scale: f32,
+    out_shf1: *mut SubHydroBuffer,
+) -> i32 {
+    run_guarded(|| {
+        if out_shf1.is_null() {
+            return set_error(SUB_HYDROFLOW_ERR_NULL, "out_shf1 is null".into());
+        }
+        let view = match unsafe { grid_from_ffi(desc, bed, bed_len) } {
+            Ok(v) => v,
+            Err(rc) => return rc,
+        };
+        let res = match solve_river_flow(
+            &view,
+            &RiverConfig {
+                discharge_scale,
+                obstacle_height_m: 0.061,
+            },
+        ) {
+            Ok(r) => r,
+            Err(e) => return map_err(e),
+        };
+        let hdr = ShfHeader {
+            flags: 0,
+            boundary_mode: BoundaryMode::ClosedReflective,
+            width: view.width,
+            height: view.height,
+            layer_count: 1,
+            frame_count: 1,
+            origin_x_m: view.origin_x_m,
+            origin_y_m: view.origin_y_m,
+            cell_size_x_m: view.cell_size_x_m,
+            cell_size_y_m: view.cell_size_y_m,
+            nodata_bits: view.nodata_bits,
+            payload_len: 0,
+        };
+        match encode_shf1(
+            &hdr,
+            &[LayerSlice {
+                kind: LayerKind::RiverRgba16f,
+                encoding: LayerEncoding::RawRgba16f,
+                bytes: &res.rgba16f,
+            }],
+        ) {
+            Ok(blob) => {
+                write_buf(out_shf1, blob);
+                SUB_HYDROFLOW_OK
+            }
+            Err(e) => map_err(e),
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sub_hydroflow_eikonal(
+    desc: *const SubHydroGridDesc,
+    bed: *const f32,
+    bed_len: usize,
+    water_level_m: f32,
+    wavelength_m: f32,
+    out_shf1: *mut SubHydroBuffer,
+) -> i32 {
+    run_guarded(|| {
+        if out_shf1.is_null() {
+            return set_error(SUB_HYDROFLOW_ERR_NULL, "out_shf1 is null".into());
+        }
+        let view = match unsafe { grid_from_ffi(desc, bed, bed_len) } {
+            Ok(v) => v,
+            Err(rc) => return rc,
+        };
+        let cfg = EikonalConfig {
+            wavelength_m,
+            ..EikonalConfig::default()
+        };
+        let res = match bake_eikonal_shoal(&view, water_level_m, &cfg) {
+            Ok(r) => r,
+            Err(e) => return map_err(e),
+        };
+        let hdr = ShfHeader {
+            flags: 0,
+            boundary_mode: BoundaryMode::OpenOutflow,
+            width: view.width,
+            height: view.height,
+            layer_count: 1,
+            frame_count: 1,
+            origin_x_m: view.origin_x_m,
+            origin_y_m: view.origin_y_m,
+            cell_size_x_m: view.cell_size_x_m,
+            cell_size_y_m: view.cell_size_y_m,
+            nodata_bits: view.nodata_bits,
+            payload_len: 0,
+        };
+        match encode_shf1(
+            &hdr,
+            &[LayerSlice {
+                kind: LayerKind::EikonalRgba16f,
+                encoding: LayerEncoding::RawRgba16f,
+                bytes: &res.rgba16f,
+            }],
+        ) {
+            Ok(blob) => {
+                write_buf(out_shf1, blob);
+                SUB_HYDROFLOW_OK
+            }
+            Err(e) => map_err(e),
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sub_hydroflow_decode_shf1(
+    bytes: *const u8,
+    len: usize,
+    out_info: *mut SubHydroHeaderInfo,
+) -> i32 {
+    run_guarded(|| {
+        if bytes.is_null() || out_info.is_null() {
+            return set_error(SUB_HYDROFLOW_ERR_NULL, "null pointer argument".into());
+        }
+        let slice = unsafe { slice::from_raw_parts(bytes, len) };
+        let cont = match decode_shf1(slice) {
+            Ok(c) => c,
+            Err(e) => return map_err(e),
+        };
+        unsafe {
+            ptr::write(
+                out_info,
+                SubHydroHeaderInfo {
+                    width: cont.header.width,
+                    height: cont.header.height,
+                    layer_count: cont.header.layer_count,
+                    frame_count: cont.header.frame_count,
+                    payload_len: cont.header.payload_len,
+                },
+            );
+        }
+        SUB_HYDROFLOW_OK
+    })
+}

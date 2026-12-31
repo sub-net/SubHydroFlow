@@ -1,0 +1,55 @@
+name: Benchmark
+
+on:
+  push:
+    branches: [master, main]
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+concurrency:
+  group: subhydroflow-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    runs-on: linux-amd64
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build release CLI (x86-64-v3 + PGO)
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          host_triple="$(rustc -vV | awk '/^host:/ { print $2 }')"
+          sysroot="$(rustc --print sysroot)"
+          llvm_profdata="${sysroot}/lib/rustlib/${host_triple}/bin/llvm-profdata"
+          if [[ ! -x "${llvm_profdata}" ]]; then
+            flock "${RUSTUP_HOME:-$HOME/.rustup}/.llvm-tools.lock" \
+              bash -c 'test -x "$1" || rustup component add llvm-tools' _ "${llvm_profdata}"
+          fi
+          test -x "${llvm_profdata}"
+
+          root="${RUNNER_TEMP:-/tmp}/subhydroflow-bench-target"
+          rm -rf "${root}"
+          mkdir -p "${root}/pgo" "${root}/release"
+
+          CARGO_TARGET_DIR="${root}/pgo-gen" \
+            RUSTFLAGS="-C target-cpu=x86-64-v3 -C profile-generate=${root}/pgo" \
+            cargo build --locked --profile release-pgo -p sub-hydroflow-cli --bin sub-hydroflow
+          "${root}/pgo-gen/release-pgo/sub-hydroflow" bench >/dev/null
+          "${llvm_profdata}" merge -o "${root}/pgo/merged.profdata" "${root}/pgo"
+
+          CARGO_TARGET_DIR="${root}/pgo-use" \
+            RUSTFLAGS="-C target-cpu=x86-64-v3 -C profile-use=${root}/pgo/merged.profdata" \
+            cargo build --locked --profile release-pgo -p sub-hydroflow-cli --bin sub-hydroflow
+          cp "${root}/pgo-use/release-pgo/sub-hydroflow" "${root}/release/sub-hydroflow"
+
+      - name: Run release benchmarks
+        run: |
+          set -euo pipefail
+          bin="${RUNNER_TEMP:-/tmp}/subhydroflow-bench-target/release/sub-hydroflow"
+          "${bin}" --version
+          "${bin}" bench
+          "${bin}" bench --json

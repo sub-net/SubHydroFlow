@@ -1,0 +1,554 @@
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process;
+use std::time::Instant;
+
+use sub_hydroflow_core::synthetic::{
+    alpine_streambed_dem, bumpy_lake_dem, crater_basin_dem, hemispherical_bowl_dem,
+};
+use sub_hydroflow_core::*;
+
+fn usage() -> ! {
+    eprintln!(
+        "sub-hydroflow {} — terrain hydrology, MUSCL-Hancock 2D SWE, horizon/SVF, river psi, Eikonal\n\
+         Usage:\n\
+         \tsub-hydroflow drain --synthetic [--size N] [--output FILE] [--json]\n\
+         \tsub-hydroflow swe --synthetic [--size N] [--duration S] [--output FILE] [--json]\n\
+         \tsub-hydroflow microclimate --synthetic [--size N] [--output FILE] [--json]\n\
+         \tsub-hydroflow river --synthetic [--width W] [--height H] [--output FILE] [--json]\n\
+         \tsub-hydroflow eikonal --synthetic [--size N] [--output FILE] [--json]\n\
+         \tsub-hydroflow info --input FILE [--json]\n\
+         \tsub-hydroflow verify --input FILE\n\
+         \tsub-hydroflow bench [--json]",
+        env!("CARGO_PKG_VERSION")
+    );
+    process::exit(2);
+}
+
+fn next_val(args: &[String], idx: &mut usize, flag: &str) -> String {
+    *idx += 1;
+    args.get(*idx).cloned().unwrap_or_else(|| {
+        eprintln!("error: missing value for {flag}");
+        process::exit(2);
+    })
+}
+
+fn write_out(path: &Option<PathBuf>, bytes: &[u8]) {
+    if let Some(p) = path {
+        if let Err(e) = fs::write(p, bytes) {
+            eprintln!("error: failed to write {}: {e}", p.display());
+            process::exit(1);
+        }
+    }
+}
+
+fn cmd_drain(args: &[String]) {
+    let mut size: u32 = 128;
+    let mut out: Option<PathBuf> = None;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--synthetic" => {}
+            "--size" => size = next_val(args, &mut i, "--size").parse().unwrap_or(128),
+            "--output" => out = Some(PathBuf::from(next_val(args, &mut i, "--output"))),
+            "--json" => json = true,
+            other => {
+                eprintln!("error: unknown flag {other}");
+                usage();
+            }
+        }
+        i += 1;
+    }
+    let dem = crater_basin_dem(size, size, 1.0);
+    let res =
+        analyze_drainage(&dem.as_view(), None, &DrainageConfig::default()).unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            process::exit(1);
+        });
+    let filled_b = pack_f32_le(&res.filled);
+    let dep_b = pack_f32_le(&res.depression_depth_m);
+    let twi_b = pack_f32_le(&res.twi);
+    let hdr = ShfHeader {
+        flags: FLAG_HAS_NODATA | FLAG_USES_DINF,
+        boundary_mode: BoundaryMode::OpenOutflow,
+        width: size,
+        height: size,
+        layer_count: 3,
+        frame_count: 1,
+        origin_x_m: dem.origin_x_m,
+        origin_y_m: dem.origin_y_m,
+        cell_size_x_m: dem.cell_size_x_m,
+        cell_size_y_m: dem.cell_size_y_m,
+        nodata_bits: dem.nodata_bits,
+        payload_len: 0,
+    };
+    let blob = encode_shf1(
+        &hdr,
+        &[
+            LayerSlice {
+                kind: LayerKind::FilledDem,
+                encoding: LayerEncoding::RawF32,
+                bytes: &filled_b,
+            },
+            LayerSlice {
+                kind: LayerKind::DepDepth,
+                encoding: LayerEncoding::RawF32,
+                bytes: &dep_b,
+            },
+            LayerSlice {
+                kind: LayerKind::Twi,
+                encoding: LayerEncoding::RawF32,
+                bytes: &twi_b,
+            },
+        ],
+    )
+    .unwrap();
+    write_out(&out, &blob);
+    if json {
+        println!(
+            "{{\"width\":{size},\"height\":{size},\"depression_volume_m3\":{:.4},\"bytes\":{}}}",
+            res.depression_volume_m3,
+            blob.len()
+        );
+    } else {
+        println!(
+            "drain: {size}x{size} depression_volume_m3={:.3} bytes={}",
+            res.depression_volume_m3,
+            blob.len()
+        );
+    }
+}
+
+fn cmd_swe(args: &[String]) {
+    let mut size: u32 = 64;
+    let mut duration_s: f64 = 10.0;
+    let mut out: Option<PathBuf> = None;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--synthetic" => {}
+            "--size" => size = next_val(args, &mut i, "--size").parse().unwrap_or(64),
+            "--duration" => {
+                duration_s = next_val(args, &mut i, "--duration").parse().unwrap_or(10.0)
+            }
+            "--output" => out = Some(PathBuf::from(next_val(args, &mut i, "--output"))),
+            "--json" => json = true,
+            other => {
+                eprintln!("error: unknown flag {other}");
+                usage();
+            }
+        }
+        i += 1;
+    }
+    let dem = bumpy_lake_dem(size, size, 1.0);
+    let init_h: Vec<f64> = dem
+        .values
+        .iter()
+        .map(|&z| (5.0 - f64::from(z)).max(0.0))
+        .collect();
+    let cfg = SweConfig {
+        duration_s,
+        max_steps: 2000,
+        manning_n: 0.03,
+        boundary: BoundaryMode::ClosedReflective,
+        initial_depth_m: Some(init_h),
+        ..SweConfig::default()
+    };
+    let res = simulate_swe(&dem.as_view(), &cfg).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        process::exit(1);
+    });
+    let depth_b = pack_f32_le(&res.depth_m);
+    let vx_b = pack_f32_le(&res.vel_x_ms);
+    let vy_b = pack_f32_le(&res.vel_y_ms);
+    let hdr = ShfHeader {
+        flags: FLAG_HAS_NODATA,
+        boundary_mode: BoundaryMode::ClosedReflective,
+        width: size,
+        height: size,
+        layer_count: 3,
+        frame_count: 1,
+        origin_x_m: dem.origin_x_m,
+        origin_y_m: dem.origin_y_m,
+        cell_size_x_m: dem.cell_size_x_m,
+        cell_size_y_m: dem.cell_size_y_m,
+        nodata_bits: dem.nodata_bits,
+        payload_len: 0,
+    };
+    let blob = encode_shf1(
+        &hdr,
+        &[
+            LayerSlice {
+                kind: LayerKind::SweDepthM,
+                encoding: LayerEncoding::RawF32,
+                bytes: &depth_b,
+            },
+            LayerSlice {
+                kind: LayerKind::SweVelX,
+                encoding: LayerEncoding::RawF32,
+                bytes: &vx_b,
+            },
+            LayerSlice {
+                kind: LayerKind::SweVelY,
+                encoding: LayerEncoding::RawF32,
+                bytes: &vy_b,
+            },
+        ],
+    )
+    .unwrap();
+    write_out(&out, &blob);
+    if json {
+        println!(
+            "{{\"width\":{size},\"height\":{size},\"steps\":{},\"max_depth_m\":{:.6},\"max_velocity_ms\":{:.6e}}}",
+            res.steps, res.max_depth_m, res.max_velocity_ms
+        );
+    } else {
+        println!(
+            "swe: {size}x{size} steps={} max_depth_m={:.4} max_velocity_ms={:.3e}",
+            res.steps, res.max_depth_m, res.max_velocity_ms
+        );
+    }
+}
+
+fn cmd_microclimate(args: &[String]) {
+    let mut size: u32 = 64;
+    let mut out: Option<PathBuf> = None;
+    let mut json = false;
+    let mut use_gpu = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--synthetic" => {}
+            "--gpu" => use_gpu = true,
+            "--size" => size = next_val(args, &mut i, "--size").parse().unwrap_or(64),
+            "--output" => out = Some(PathBuf::from(next_val(args, &mut i, "--output"))),
+            "--json" => json = true,
+            other => {
+                eprintln!("error: unknown flag {other}");
+                usage();
+            }
+        }
+        i += 1;
+    }
+    let dem = crater_basin_dem(size, size, 1.0);
+    #[cfg(feature = "gpu")]
+    if use_gpu {
+        let ctx = sub_hydroflow_wgpu::GpuContext::new().unwrap_or_else(|e| {
+            eprintln!("error: gpu init failed: {e}");
+            process::exit(1);
+        });
+        let svf = ctx
+            .compute_horizon_svf_grid(&dem.as_view(), DEFAULT_MAX_HORIZON_M as f32)
+            .unwrap_or_else(|e| {
+                eprintln!("error: gpu horizon failed: {e}");
+                process::exit(1);
+            });
+        let mean_svf = svf.iter().map(|&v| f64::from(v)).sum::<f64>() / svf.len().max(1) as f64;
+        if json {
+            println!(
+                "{{\"width\":{size},\"height\":{size},\"gpu\":true,\"mean_svf\":{mean_svf:.5}}}"
+            );
+        } else {
+            println!("microclimate (gpu): {size}x{size} mean_svf={mean_svf:.4}");
+        }
+        return;
+    }
+    #[cfg(not(feature = "gpu"))]
+    if use_gpu {
+        eprintln!("error: binary built without --features gpu");
+        process::exit(2);
+    }
+    let res = analyze_microclimate(&dem.as_view(), &MicroclimateConfig::default()).unwrap();
+    let svf_b = pack_f32_le(&res.svf);
+    let beam_b = pack_f32_le(&res.beam_factor);
+    let hdr = ShfHeader {
+        flags: FLAG_HAS_NODATA,
+        boundary_mode: BoundaryMode::OpenOutflow,
+        width: size,
+        height: size,
+        layer_count: 2,
+        frame_count: 1,
+        origin_x_m: dem.origin_x_m,
+        origin_y_m: dem.origin_y_m,
+        cell_size_x_m: dem.cell_size_x_m,
+        cell_size_y_m: dem.cell_size_y_m,
+        nodata_bits: dem.nodata_bits,
+        payload_len: 0,
+    };
+    let blob = encode_shf1(
+        &hdr,
+        &[
+            LayerSlice {
+                kind: LayerKind::Svf,
+                encoding: LayerEncoding::RawF32,
+                bytes: &svf_b,
+            },
+            LayerSlice {
+                kind: LayerKind::BeamFactor,
+                encoding: LayerEncoding::RawF32,
+                bytes: &beam_b,
+            },
+        ],
+    )
+    .unwrap();
+    write_out(&out, &blob);
+    if json {
+        println!(
+            "{{\"width\":{size},\"height\":{size},\"mean_svf\":{:.5},\"mean_beam_factor\":{:.5}}}",
+            res.mean_svf, res.mean_beam_factor
+        );
+    } else {
+        println!(
+            "microclimate: {size}x{size} mean_svf={:.4} mean_beam_factor={:.4}",
+            res.mean_svf, res.mean_beam_factor
+        );
+    }
+}
+
+fn cmd_river(args: &[String]) {
+    let mut width: u32 = 64;
+    let mut height: u32 = 64;
+    let mut out: Option<PathBuf> = None;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--synthetic" => {}
+            "--width" => width = next_val(args, &mut i, "--width").parse().unwrap_or(64),
+            "--height" => height = next_val(args, &mut i, "--height").parse().unwrap_or(64),
+            "--output" => out = Some(PathBuf::from(next_val(args, &mut i, "--output"))),
+            "--json" => json = true,
+            other => {
+                eprintln!("error: unknown flag {other}");
+                usage();
+            }
+        }
+        i += 1;
+    }
+    let bed = alpine_streambed_dem(width, height, 1.0);
+    let res = solve_river_flow(&bed.as_view(), &RiverConfig::default()).unwrap();
+    let hdr = ShfHeader {
+        flags: 0,
+        boundary_mode: BoundaryMode::ClosedReflective,
+        width,
+        height,
+        layer_count: 1,
+        frame_count: 1,
+        origin_x_m: 0.0,
+        origin_y_m: f64::from(height),
+        cell_size_x_m: 1.0,
+        cell_size_y_m: 1.0,
+        nodata_bits: DEFAULT_NODATA_BITS,
+        payload_len: 0,
+    };
+    let blob = encode_shf1(
+        &hdr,
+        &[LayerSlice {
+            kind: LayerKind::RiverRgba16f,
+            encoding: LayerEncoding::RawRgba16f,
+            bytes: &res.rgba16f,
+        }],
+    )
+    .unwrap();
+    write_out(&out, &blob);
+    if json {
+        println!(
+            "{{\"width\":{width},\"height\":{height},\"mean_wet_speed_mps\":{:.4},\"max_speed_mps\":{:.4}}}",
+            res.mean_wet_speed_mps, res.max_speed_mps
+        );
+    } else {
+        println!(
+            "river: {width}x{height} mean_wet_speed_mps={:.3} max_speed_mps={:.3}",
+            res.mean_wet_speed_mps, res.max_speed_mps
+        );
+    }
+}
+
+fn cmd_eikonal(args: &[String]) {
+    let mut size: u32 = 64;
+    let mut out: Option<PathBuf> = None;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--synthetic" => {}
+            "--size" => size = next_val(args, &mut i, "--size").parse().unwrap_or(64),
+            "--output" => out = Some(PathBuf::from(next_val(args, &mut i, "--output"))),
+            "--json" => json = true,
+            other => {
+                eprintln!("error: unknown flag {other}");
+                usage();
+            }
+        }
+        i += 1;
+    }
+    let bed = hemispherical_bowl_dem(size, size, 1.0, 4.0, size as f32 * 0.45);
+    let res = bake_eikonal_shoal(&bed.as_view(), 5.0, &EikonalConfig::default()).unwrap();
+    let hdr = ShfHeader {
+        flags: 0,
+        boundary_mode: BoundaryMode::OpenOutflow,
+        width: size,
+        height: size,
+        layer_count: 1,
+        frame_count: 1,
+        origin_x_m: 0.0,
+        origin_y_m: f64::from(size),
+        cell_size_x_m: 1.0,
+        cell_size_y_m: 1.0,
+        nodata_bits: DEFAULT_NODATA_BITS,
+        payload_len: 0,
+    };
+    let blob = encode_shf1(
+        &hdr,
+        &[LayerSlice {
+            kind: LayerKind::EikonalRgba16f,
+            encoding: LayerEncoding::RawRgba16f,
+            bytes: &res.rgba16f,
+        }],
+    )
+    .unwrap();
+    write_out(&out, &blob);
+    if json {
+        println!(
+            "{{\"width\":{size},\"height\":{size},\"sweeps\":{}}}",
+            res.sweeps_run
+        );
+    } else {
+        println!("eikonal: {size}x{size} sweeps={}", res.sweeps_run);
+    }
+}
+
+fn cmd_info_verify(args: &[String], verify_only: bool) {
+    let mut input: Option<PathBuf> = None;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" => input = Some(PathBuf::from(next_val(args, &mut i, "--input"))),
+            "--json" => json = true,
+            other => {
+                eprintln!("error: unknown flag {other}");
+                usage();
+            }
+        }
+        i += 1;
+    }
+    let path = input.unwrap_or_else(|| {
+        eprintln!("error: --input is required");
+        process::exit(2);
+    });
+    let bytes = fs::read(&path).unwrap_or_else(|e| {
+        eprintln!("error: failed to read {}: {e}", path.display());
+        process::exit(1);
+    });
+    let cont = decode_shf1(&bytes).unwrap_or_else(|e| {
+        eprintln!("error: invalid SHF1: {e}");
+        process::exit(1);
+    });
+    if verify_only {
+        println!(
+            "verify: OK ({} layers, {}x{})",
+            cont.entries.len(),
+            cont.header.width,
+            cont.header.height
+        );
+    } else if json {
+        println!(
+            "{{\"width\":{},\"height\":{},\"layers\":{},\"frames\":{},\"payload_bytes\":{}}}",
+            cont.header.width,
+            cont.header.height,
+            cont.header.layer_count,
+            cont.header.frame_count,
+            cont.header.payload_len
+        );
+    } else {
+        println!(
+            "SHF1 v1: {}x{} layers={} frames={} payload={} bytes",
+            cont.header.width,
+            cont.header.height,
+            cont.header.layer_count,
+            cont.header.frame_count,
+            cont.header.payload_len
+        );
+    }
+}
+
+fn cmd_bench(args: &[String]) {
+    let json = args.iter().any(|a| a == "--json");
+
+    let pf_dem = crater_basin_dem(512, 512, 1.0);
+    let t0 = Instant::now();
+    let _ = analyze_drainage(&pf_dem.as_view(), None, &DrainageConfig::default()).unwrap();
+    let pf_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let swe_dem = bumpy_lake_dem(128, 128, 1.0);
+    let init_h: Vec<f64> = swe_dem
+        .values
+        .iter()
+        .map(|&z| (5.0 - f64::from(z)).max(0.0))
+        .collect();
+    let t1 = Instant::now();
+    let swe_res = simulate_swe(
+        &swe_dem.as_view(),
+        &SweConfig {
+            duration_s: 100.0,
+            max_steps: 200,
+            manning_n: 0.03,
+            boundary: BoundaryMode::ClosedReflective,
+            initial_depth_m: Some(init_h),
+            ..SweConfig::default()
+        },
+    )
+    .unwrap();
+    let swe_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+    let mc_dem = crater_basin_dem(256, 256, 1.0);
+    let t2 = Instant::now();
+    let _ = analyze_microclimate(&mc_dem.as_view(), &MicroclimateConfig::default()).unwrap();
+    let mc_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+    let rv_dem = alpine_streambed_dem(128, 64, 1.0);
+    let t3 = Instant::now();
+    let _ = solve_river_flow(&rv_dem.as_view(), &RiverConfig::default()).unwrap();
+    let rv_ms = t3.elapsed().as_secs_f64() * 1000.0;
+
+    let ek_dem = hemispherical_bowl_dem(256, 256, 1.0, 4.0, 100.0);
+    let t4 = Instant::now();
+    let _ = bake_eikonal_shoal(&ek_dem.as_view(), 5.0, &EikonalConfig::default()).unwrap();
+    let ek_ms = t4.elapsed().as_secs_f64() * 1000.0;
+
+    if json {
+        println!(
+            "{{\"priority_flood_512_ms\":{pf_ms:.3},\"swe_128x{}_ms\":{swe_ms:.3},\"swe_steps\":{},\"microclimate_256_ms\":{mc_ms:.3},\"river_128x64_ms\":{rv_ms:.3},\"eikonal_256_ms\":{ek_ms:.3}}}",
+            swe_res.steps, swe_res.steps
+        );
+    } else {
+        println!("bench: pf_512={pf_ms:.2}ms swe_128x{}={swe_ms:.2}ms micro_256={mc_ms:.2}ms river_128x64={rv_ms:.2}ms eikonal_256={ek_ms:.2}ms", swe_res.steps);
+    }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 {
+        usage();
+    }
+    match args[1].as_str() {
+        "--version" | "-V" => println!("sub-hydroflow {}", env!("CARGO_PKG_VERSION")),
+        "--help" | "-h" => usage(),
+        "drain" => cmd_drain(&args[2..]),
+        "swe" => cmd_swe(&args[2..]),
+        "microclimate" => cmd_microclimate(&args[2..]),
+        "river" => cmd_river(&args[2..]),
+        "eikonal" => cmd_eikonal(&args[2..]),
+        "info" => cmd_info_verify(&args[2..], false),
+        "verify" => cmd_info_verify(&args[2..], true),
+        "bench" => cmd_bench(&args[2..]),
+        other => {
+            eprintln!("error: unknown command '{other}'");
+            usage();
+        }
+    }
+}

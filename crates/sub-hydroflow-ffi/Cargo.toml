@@ -1,0 +1,24 @@
+[package]
+name = "sub-hydroflow-ffi"
+description = "C99 FFI bindings (cdylib + staticlib + rlib) for SubHydroFlow"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["hydrology", "shallow-water", "dem", "ffi"]
+categories = ["science", "algorithms", "api-bindings"]
+
+[lib]
+name = "sub_hydroflow"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = ["simd"]
+parallel = ["sub-hydroflow-core/parallel"]
+simd = ["sub-hydroflow-core/std", "sub-hydroflow-core/simd"]
+
+[dependencies]
+sub-hydroflow-core = { path = "../sub-hydroflow-core", features = ["std"] }

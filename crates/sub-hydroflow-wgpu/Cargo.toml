@@ -1,0 +1,24 @@
+[package]
+name = "sub-hydroflow-wgpu"
+description = "Portable baseline wgpu WGSL compute backend for SubHydroFlow 2D SWE, horizon/SVF, and river Red-Black SOR"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["hydrology", "shallow-water", "svf", "wgpu", "wgsl"]
+categories = ["algorithms", "graphics", "science"]
+
+[dependencies]
+bytemuck = { version = "1.24", features = ["derive"] }
+sub-hydroflow-core = { version = "0.1.0", path = "../sub-hydroflow-core", default-features = false }
+wgpu = "24"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster = "0.4"
+
+[dev-dependencies]
+naga = { version = "24", features = ["wgsl-in"] }
+sub-hydroflow-core = { version = "0.1.0", path = "../sub-hydroflow-core", features = ["std"] }

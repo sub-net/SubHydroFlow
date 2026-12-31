@@ -1,0 +1,26 @@
+[package]
+name = "sub-hydroflow-cli"
+description = "Command-line terrain hydrology, 2D SWE, microclimate, river flowmap, and Eikonal shoaling tool for SubHydroFlow"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["hydrology", "shallow-water", "dem", "svf", "cli"]
+categories = ["command-line-utilities", "science", "algorithms"]
+
+[[bin]]
+name = "sub-hydroflow"
+path = "src/main.rs"
+
+[features]
+default = ["simd", "parallel"]
+simd = ["sub-hydroflow-core/simd"]
+parallel = ["sub-hydroflow-core/parallel"]
+gpu = ["dep:sub-hydroflow-wgpu"]
+
+[dependencies]
+sub-hydroflow-core = { path = "../sub-hydroflow-core", features = ["std"] }
+sub-hydroflow-wgpu = { version = "0.1.0", path = "../sub-hydroflow-wgpu", optional = true }

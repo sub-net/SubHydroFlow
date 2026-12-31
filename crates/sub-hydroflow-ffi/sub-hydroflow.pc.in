@@ -1,0 +1,12 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: sub-hydroflow
+Description: SubHydroFlow C99 terrain hydrology, MUSCL-Hancock 2D SWE, horizon/SVF, river flowmap, and Eikonal shoaling library
+URL: https://git.exil.es/algo/SubHydroFlow
+Version: @VERSION@
+Libs: -L${libdir} -lsub_hydroflow
+Libs.private: -lpthread -ldl -lm
+Cflags: -I${includedir}
