@@ -776,7 +776,7 @@ dependencies = [
 
 [[package]]
 name = "sub-hydroflow-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sub-hydroflow-core",
  "sub-hydroflow-wgpu",
@@ -784,7 +784,7 @@ dependencies = [
 
 [[package]]
 name = "sub-hydroflow-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libm",
  "rayon",
@@ -792,14 +792,14 @@ dependencies = [
 
 [[package]]
 name = "sub-hydroflow-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sub-hydroflow-core",
 ]
 
 [[package]]
 name = "sub-hydroflow-wasm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sub-hydroflow-core",
  "wasm-bindgen",
@@ -807,7 +807,7 @@ dependencies = [
 
 [[package]]
 name = "sub-hydroflow-wgpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "naga",

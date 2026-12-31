@@ -23,4 +23,4 @@ gpu = ["dep:sub-hydroflow-wgpu"]
 
 [dependencies]
 sub-hydroflow-core = { path = "../sub-hydroflow-core", features = ["std"] }
-sub-hydroflow-wgpu = { version = "0.1.0", path = "../sub-hydroflow-wgpu", optional = true }
+sub-hydroflow-wgpu = { version = "0.2.0", path = "../sub-hydroflow-wgpu", optional = true }
