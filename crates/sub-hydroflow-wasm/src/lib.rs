@@ -10,20 +10,53 @@ pub fn version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
-fn json_f64(cfg_json: &str, key: &str, default: f64) -> f64 {
-    let needle = format!("\"{key}\"");
-    let Some(pos) = cfg_json.find(&needle) else {
-        return default;
-    };
-    let rest = &cfg_json[pos + needle.len()..];
-    let Some(colon) = rest.find(':') else {
-        return default;
-    };
-    let val = rest[colon + 1..].trim_start();
-    let end = val
-        .find(|c: char| !matches!(c, '0'..='9' | '-' | '+' | '.' | 'e' | 'E'))
-        .unwrap_or(val.len());
-    val[..end].parse::<f64>().unwrap_or(default)
+// Configs are flat JSON objects with known ASCII keys and finite numeric values.
+// Reject duplicate/unknown fields and malformed numbers instead of silently defaulting.
+fn config<const N: usize>(text: &str, fields: [(&str, f64); N]) -> Result<[f64; N], &'static str> {
+    let trim = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r');
+    let body = text
+        .trim_matches(trim)
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .ok_or("expected JSON object")?;
+    let mut values = fields.map(|(_, v)| v);
+    let mut seen = [false; N];
+    if body.trim_matches(trim).is_empty() {
+        return Ok(values);
+    }
+    for field in body.split(',') {
+        let (key, value) = field.split_once(':').ok_or("expected key and number")?;
+        let name = key
+            .trim_matches(trim)
+            .strip_prefix('"')
+            .and_then(|k| k.strip_suffix('"'))
+            .ok_or("expected quoted key")?;
+        let i = fields
+            .iter()
+            .position(|&(k, _)| k == name)
+            .ok_or("unknown key")?;
+        if seen[i] {
+            return Err("duplicate key");
+        }
+        seen[i] = true;
+        let number = value.trim_matches(trim);
+        let unsigned = number.strip_prefix('-').unwrap_or(number);
+        let mantissa = unsigned.split(['e', 'E']).next().unwrap();
+        let int = mantissa.split('.').next().unwrap();
+        if int.is_empty()
+            || !int.bytes().all(|b| b.is_ascii_digit())
+            || (int.starts_with('0') && int.len() > 1)
+            || mantissa.ends_with('.')
+        {
+            return Err("invalid JSON number");
+        }
+        let v = number.parse::<f64>().map_err(|_| "invalid JSON number")?;
+        if !v.is_finite() {
+            return Err("nonfinite number");
+        }
+        values[i] = v;
+    }
+    Ok(values)
 }
 
 /// Validate a 64-byte `SGP1` 2D grid header and return its metadata as JSON.
@@ -61,7 +94,8 @@ pub fn analyze_drainage_f32(
         nodata_bits: DEFAULT_NODATA_BITS,
         values: dem,
     };
-    let epsilon_m = json_f64(cfg_json, "epsilon_m", 0.0) as f32;
+    let [epsilon] = config(cfg_json, [("epsilon_m", 0.0)]).map_err(JsValue::from_str)?;
+    let epsilon_m = epsilon as f32;
     let res = analyze_drainage(
         &view,
         None,
@@ -130,9 +164,15 @@ pub fn simulate_swe_step_f32(
         nodata_bits: DEFAULT_NODATA_BITS,
         values: dem,
     };
-    let duration_s = json_f64(cfg_json, "duration_s", 5.0);
-    let manning_n = json_f64(cfg_json, "manning_n", 0.035);
-    let rainfall_mm_h = json_f64(cfg_json, "rainfall_mm_h", 25.0);
+    let [duration_s, manning_n, rainfall_mm_h] = config(
+        cfg_json,
+        [
+            ("duration_s", 5.0),
+            ("manning_n", 0.035),
+            ("rainfall_mm_h", 25.0),
+        ],
+    )
+    .map_err(JsValue::from_str)?;
     let cfg = SweConfig {
         rainfall_mm_h,
         duration_s,
@@ -184,8 +224,14 @@ pub fn analyze_microclimate_f32(
         nodata_bits: DEFAULT_NODATA_BITS,
         values: dem,
     };
-    let lat = json_f64(cfg_json, "latitude_deg", 45.0);
-    let max_h = json_f64(cfg_json, "max_horizon_m", DEFAULT_MAX_HORIZON_M);
+    let [lat, max_h] = config(
+        cfg_json,
+        [
+            ("latitude_deg", 45.0),
+            ("max_horizon_m", DEFAULT_MAX_HORIZON_M),
+        ],
+    )
+    .map_err(JsValue::from_str)?;
     let res = analyze_microclimate(
         &view,
         &MicroclimateConfig {
@@ -227,4 +273,23 @@ pub fn analyze_microclimate_f32(
         ],
     )
     .map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+#[test]
+fn config_rejects_malformed_and_duplicate_fields() {
+    let parse = |s| config(s, [("x", 1.0)]);
+    assert_eq!(parse(r#" { "x" : -2.5e-2 } "#), Ok([-0.025]));
+    assert_eq!(parse("{}"), Ok([1.0]));
+    for s in [
+        "",
+        r#"{"x":+1}"#,
+        r#"{"x":01}"#,
+        r#"{"x":1.}"#,
+        r#"{"x":1e999}"#,
+        r#"{"x":1,}"#,
+        r#"{"x":1,"x":2}"#,
+        r#"{"nested":{"x":2}}"#,
+    ] {
+        assert!(parse(s).is_err(), "{s}");
+    }
 }

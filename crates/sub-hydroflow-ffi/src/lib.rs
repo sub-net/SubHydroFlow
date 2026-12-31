@@ -1,5 +1,5 @@
 //! Panic-safe C99 FFI bindings for `sub-hydroflow-core`.
-#![allow(clippy::missing_safety_doc)]
+#![deny(unsafe_op_in_unsafe_fn)]
 
 use std::cell::RefCell;
 use std::ffi::{c_char, CString};
@@ -96,7 +96,7 @@ fn map_err(e: HydroError) -> i32 {
     set_error(code, e.to_string())
 }
 
-fn write_buf(out: *mut SubHydroBuffer, vec: Vec<u8>) {
+unsafe fn write_buf(out: *mut SubHydroBuffer, vec: Vec<u8>) {
     let mut boxed = vec.into_boxed_slice();
     let len = boxed.len();
     let ptr = if len == 0 {
@@ -106,6 +106,7 @@ fn write_buf(out: *mut SubHydroBuffer, vec: Vec<u8>) {
         let _ = Box::into_raw(boxed);
         p
     };
+    // SAFETY: callers validate alignment and guarantee exclusive writable output storage.
     unsafe {
         *out = SubHydroBuffer { data: ptr, len };
     }
@@ -146,14 +147,32 @@ pub extern "C" fn sub_hydroflow_error() -> *const c_char {
         .unwrap_or_else(|_| EMPTY_CSTR.as_ptr().cast())
 }
 
+/// # Safety
+/// Pass an unmodified successful result exactly once, after all borrows end,
+/// or a null, zero-length buffer.
 #[no_mangle]
 pub unsafe extern "C" fn sub_hydroflow_free(buf: SubHydroBuffer) {
     if !buf.data.is_null() && buf.len > 0 {
+        // SAFETY: the caller returns the original unique Box allocation with its exact length.
         unsafe {
             let slice_ptr = ptr::slice_from_raw_parts_mut(buf.data, buf.len);
             let _ = Box::from_raw(slice_ptr);
         }
     }
+}
+
+fn valid_range<T>(ptr: *const T, len: usize) -> bool {
+    !ptr.is_null()
+        && ptr.is_aligned()
+        && len <= isize::MAX as usize / size_of::<T>()
+        && (ptr as usize).checked_add(len * size_of::<T>()).is_some()
+}
+
+fn bad_range() -> i32 {
+    set_error(
+        SUB_HYDROFLOW_ERR_ARG,
+        "invalid dimensions, length or pointer alignment".into(),
+    )
 }
 
 unsafe fn grid_from_ffi<'a>(
@@ -167,8 +186,17 @@ unsafe fn grid_from_ffi<'a>(
             "null pointer argument".into(),
         ));
     }
-    let d = *desc;
-    let slice = slice::from_raw_parts(data, len);
+    if !valid_range(desc, 1) || !valid_range(data, len) || len == 0 || len > MAX_SOLVER_CELLS {
+        return Err(bad_range());
+    }
+    // SAFETY: aligned, non-null descriptor with caller-guaranteed readable storage.
+    let d = unsafe { *desc };
+    if (d.width as usize).checked_mul(d.height as usize) != Some(len) {
+        return Err(bad_range());
+    }
+    // SAFETY: length, byte bounds and alignment checked above. The caller guarantees
+    // one initialized allocation, immutable and alive throughout the call.
+    let slice = unsafe { slice::from_raw_parts(data, len) };
     Ok(GridView {
         width: d.width,
         height: d.height,
@@ -181,6 +209,11 @@ unsafe fn grid_from_ffi<'a>(
     })
 }
 
+/// # Safety
+/// Supply one readable descriptor and width × height initialized floats in a
+/// single allocation. Inputs must be aligned, immutable and live throughout
+/// the call. Output must be a separate, aligned, writable buffer descriptor.
+/// On success return its unchanged contents once to sub_hydroflow_free.
 #[no_mangle]
 pub unsafe extern "C" fn sub_hydroflow_drain(
     desc: *const SubHydroGridDesc,
@@ -193,6 +226,10 @@ pub unsafe extern "C" fn sub_hydroflow_drain(
         if out_shf1.is_null() {
             return set_error(SUB_HYDROFLOW_ERR_NULL, "out_shf1 is null".into());
         }
+        if !valid_range(out_shf1, 1) {
+            return bad_range();
+        }
+        // SAFETY: the caller guarantees readable, immutable inputs disjoint from output.
         let view = match unsafe { grid_from_ffi(desc, dem, dem_len) } {
             Ok(v) => v,
             Err(rc) => return rc,
@@ -241,7 +278,10 @@ pub unsafe extern "C" fn sub_hydroflow_drain(
             ],
         ) {
             Ok(blob) => {
-                write_buf(out_shf1, blob);
+                // SAFETY: checked aligned pointer to one exclusive output slot.
+                unsafe {
+                    write_buf(out_shf1, blob);
+                }
                 SUB_HYDROFLOW_OK
             }
             Err(e) => map_err(e),
@@ -249,6 +289,12 @@ pub unsafe extern "C" fn sub_hydroflow_drain(
     })
 }
 
+/// # Safety
+/// Supply one readable descriptor and width × height initialized floats in a
+/// single allocation. Inputs must be aligned, immutable and live throughout
+/// the call. Output must be a separate, aligned, writable buffer descriptor.
+/// On success return its unchanged contents once to sub_hydroflow_free.
+/// Non-null initial_depth_m must supply dem_len readable doubles under the same rules.
 #[no_mangle]
 pub unsafe extern "C" fn sub_hydroflow_swe(
     desc: *const SubHydroGridDesc,
@@ -264,6 +310,10 @@ pub unsafe extern "C" fn sub_hydroflow_swe(
         if out_shf1.is_null() {
             return set_error(SUB_HYDROFLOW_ERR_NULL, "out_shf1 is null".into());
         }
+        if !valid_range(out_shf1, 1) {
+            return bad_range();
+        }
+        // SAFETY: the caller guarantees readable, immutable inputs disjoint from output.
         let view = match unsafe { grid_from_ffi(desc, dem, dem_len) } {
             Ok(v) => v,
             Err(rc) => return rc,
@@ -271,6 +321,11 @@ pub unsafe extern "C" fn sub_hydroflow_swe(
         let init = if initial_depth_m.is_null() {
             None
         } else {
+            if !valid_range(initial_depth_m, dem_len) {
+                return bad_range();
+            }
+            // SAFETY: aligned, bounded length matches DEM. Caller guarantees immutable
+            // storage for dem_len initialized doubles distinct from the output.
             Some(unsafe { slice::from_raw_parts(initial_depth_m, dem_len) }.to_vec())
         };
         let bm = if closed_walls != 0 {
@@ -313,7 +368,10 @@ pub unsafe extern "C" fn sub_hydroflow_swe(
             }],
         ) {
             Ok(blob) => {
-                write_buf(out_shf1, blob);
+                // SAFETY: checked aligned pointer to one exclusive output slot.
+                unsafe {
+                    write_buf(out_shf1, blob);
+                }
                 SUB_HYDROFLOW_OK
             }
             Err(e) => map_err(e),
@@ -321,6 +379,11 @@ pub unsafe extern "C" fn sub_hydroflow_swe(
     })
 }
 
+/// # Safety
+/// Supply one readable descriptor and width × height initialized floats in a
+/// single allocation. Inputs must be aligned, immutable and live throughout
+/// the call. Output must be a separate, aligned, writable buffer descriptor.
+/// On success return its unchanged contents once to sub_hydroflow_free.
 #[no_mangle]
 pub unsafe extern "C" fn sub_hydroflow_microclimate(
     desc: *const SubHydroGridDesc,
@@ -334,6 +397,10 @@ pub unsafe extern "C" fn sub_hydroflow_microclimate(
         if out_shf1.is_null() {
             return set_error(SUB_HYDROFLOW_ERR_NULL, "out_shf1 is null".into());
         }
+        if !valid_range(out_shf1, 1) {
+            return bad_range();
+        }
+        // SAFETY: the caller guarantees readable, immutable inputs disjoint from output.
         let view = match unsafe { grid_from_ffi(desc, dem, dem_len) } {
             Ok(v) => v,
             Err(rc) => return rc,
@@ -373,7 +440,10 @@ pub unsafe extern "C" fn sub_hydroflow_microclimate(
             }],
         ) {
             Ok(blob) => {
-                write_buf(out_shf1, blob);
+                // SAFETY: checked aligned pointer to one exclusive output slot.
+                unsafe {
+                    write_buf(out_shf1, blob);
+                }
                 SUB_HYDROFLOW_OK
             }
             Err(e) => map_err(e),
@@ -381,6 +451,11 @@ pub unsafe extern "C" fn sub_hydroflow_microclimate(
     })
 }
 
+/// # Safety
+/// Supply one readable descriptor and width × height initialized floats in a
+/// single allocation. Inputs must be aligned, immutable and live throughout
+/// the call. Output must be a separate, aligned, writable buffer descriptor.
+/// On success return its unchanged contents once to sub_hydroflow_free.
 #[no_mangle]
 pub unsafe extern "C" fn sub_hydroflow_river(
     desc: *const SubHydroGridDesc,
@@ -393,6 +468,10 @@ pub unsafe extern "C" fn sub_hydroflow_river(
         if out_shf1.is_null() {
             return set_error(SUB_HYDROFLOW_ERR_NULL, "out_shf1 is null".into());
         }
+        if !valid_range(out_shf1, 1) {
+            return bad_range();
+        }
+        // SAFETY: the caller guarantees readable, immutable inputs disjoint from output.
         let view = match unsafe { grid_from_ffi(desc, bed, bed_len) } {
             Ok(v) => v,
             Err(rc) => return rc,
@@ -430,7 +509,10 @@ pub unsafe extern "C" fn sub_hydroflow_river(
             }],
         ) {
             Ok(blob) => {
-                write_buf(out_shf1, blob);
+                // SAFETY: checked aligned pointer to one exclusive output slot.
+                unsafe {
+                    write_buf(out_shf1, blob);
+                }
                 SUB_HYDROFLOW_OK
             }
             Err(e) => map_err(e),
@@ -438,6 +520,11 @@ pub unsafe extern "C" fn sub_hydroflow_river(
     })
 }
 
+/// # Safety
+/// Supply one readable descriptor and width × height initialized floats in a
+/// single allocation. Inputs must be aligned, immutable and live throughout
+/// the call. Output must be a separate, aligned, writable buffer descriptor.
+/// On success return its unchanged contents once to sub_hydroflow_free.
 #[no_mangle]
 pub unsafe extern "C" fn sub_hydroflow_eikonal(
     desc: *const SubHydroGridDesc,
@@ -451,6 +538,10 @@ pub unsafe extern "C" fn sub_hydroflow_eikonal(
         if out_shf1.is_null() {
             return set_error(SUB_HYDROFLOW_ERR_NULL, "out_shf1 is null".into());
         }
+        if !valid_range(out_shf1, 1) {
+            return bad_range();
+        }
+        // SAFETY: the caller guarantees readable, immutable inputs disjoint from output.
         let view = match unsafe { grid_from_ffi(desc, bed, bed_len) } {
             Ok(v) => v,
             Err(rc) => return rc,
@@ -486,7 +577,10 @@ pub unsafe extern "C" fn sub_hydroflow_eikonal(
             }],
         ) {
             Ok(blob) => {
-                write_buf(out_shf1, blob);
+                // SAFETY: checked aligned pointer to one exclusive output slot.
+                unsafe {
+                    write_buf(out_shf1, blob);
+                }
                 SUB_HYDROFLOW_OK
             }
             Err(e) => map_err(e),
@@ -494,6 +588,9 @@ pub unsafe extern "C" fn sub_hydroflow_eikonal(
     })
 }
 
+/// # Safety
+/// Provide len initialized, readable, immutable bytes in one allocation for
+/// the call and a separate, aligned, writable output header.
 #[no_mangle]
 pub unsafe extern "C" fn sub_hydroflow_decode_shf1(
     bytes: *const u8,
@@ -504,11 +601,16 @@ pub unsafe extern "C" fn sub_hydroflow_decode_shf1(
         if bytes.is_null() || out_info.is_null() {
             return set_error(SUB_HYDROFLOW_ERR_NULL, "null pointer argument".into());
         }
+        if !valid_range(bytes, len) || !valid_range(out_info, 1) || len as u64 > MAX_SHF1_BYTES {
+            return bad_range();
+        }
+        // SAFETY: bounded byte range, readable in one allocation by the caller contract.
         let slice = unsafe { slice::from_raw_parts(bytes, len) };
         let cont = match decode_shf1(slice) {
             Ok(c) => c,
             Err(e) => return map_err(e),
         };
+        // SAFETY: validated alignment, caller supplies one exclusive writable header slot.
         unsafe {
             ptr::write(
                 out_info,
@@ -523,4 +625,70 @@ pub unsafe extern "C" fn sub_hydroflow_decode_shf1(
         }
         SUB_HYDROFLOW_OK
     })
+}
+
+#[test]
+fn reject_invalid_ranges_before_slice_construction() {
+    let desc = SubHydroGridDesc {
+        width: 1,
+        height: 1,
+        origin_x_m: 0.0,
+        origin_y_m: 0.0,
+        cell_size_x_m: 1.0,
+        cell_size_y_m: 1.0,
+        nodata_bits: DEFAULT_NODATA_BITS,
+    };
+    let mut out = SubHydroBuffer {
+        data: ptr::null_mut(),
+        len: 0,
+    };
+    let data = [1.0f32; 2];
+    let misaligned = data.as_ptr().cast::<u8>().wrapping_add(1);
+    let mut header = SubHydroHeaderInfo::default();
+    // SAFETY: live disjoint fixtures. Invalid lengths and misaligned pointers
+    // are deliberately supplied only to guards that reject them before access.
+    unsafe {
+        for len in [
+            0,
+            2,
+            MAX_SOLVER_CELLS + 1,
+            isize::MAX as usize / 4 + 1,
+            usize::MAX,
+        ] {
+            assert_eq!(
+                sub_hydroflow_drain(&desc, data.as_ptr(), len, 0.0, &mut out),
+                SUB_HYDROFLOW_ERR_ARG
+            );
+        }
+        assert_eq!(
+            sub_hydroflow_drain(&desc, misaligned.cast(), 1, 0.0, &mut out),
+            SUB_HYDROFLOW_ERR_ARG
+        );
+        assert_eq!(
+            sub_hydroflow_drain(misaligned.cast(), data.as_ptr(), 1, 0.0, &mut out),
+            SUB_HYDROFLOW_ERR_ARG
+        );
+        assert_eq!(
+            sub_hydroflow_drain(&desc, data.as_ptr(), 1, 0.0, misaligned.cast_mut().cast()),
+            SUB_HYDROFLOW_ERR_ARG
+        );
+        assert_eq!(
+            sub_hydroflow_swe(
+                &desc,
+                data.as_ptr(),
+                1,
+                misaligned.cast(),
+                1.0,
+                0.0,
+                1,
+                &mut out
+            ),
+            SUB_HYDROFLOW_ERR_ARG
+        );
+        assert_eq!(
+            sub_hydroflow_decode_shf1(misaligned, usize::MAX, &mut header),
+            SUB_HYDROFLOW_ERR_ARG
+        );
+    }
+    assert!(out.data.is_null());
 }

@@ -1,5 +1,6 @@
 use std::env;
 use std::fs;
+use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process;
 use std::time::Instant;
@@ -34,6 +35,36 @@ fn next_val(args: &[String], idx: &mut usize, flag: &str) -> String {
     })
 }
 
+fn check_size(w: u32, h: u32) {
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_SOLVER_CELLS as u64 {
+        usage();
+    }
+}
+
+fn read_bounded(mut reader: impl Read, limit: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 65536];
+    loop {
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(bytes);
+        }
+        if bytes.len() as u64 + n as u64 > limit {
+            return Err(io::Error::other("SHF1 too large"));
+        }
+        bytes.try_reserve_exact(n).map_err(io::Error::other)?;
+        bytes.extend_from_slice(&chunk[..n]);
+    }
+}
+
+fn read_shf(path: &PathBuf) -> io::Result<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    if file.metadata()?.len() > MAX_SHF1_BYTES {
+        return Err(io::Error::other("SHF1 too large"));
+    }
+    read_bounded(file, MAX_SHF1_BYTES)
+}
+
 fn write_out(path: &Option<PathBuf>, bytes: &[u8]) {
     if let Some(p) = path {
         if let Err(e) = fs::write(p, bytes) {
@@ -51,7 +82,11 @@ fn cmd_drain(args: &[String]) {
     while i < args.len() {
         match args[i].as_str() {
             "--synthetic" => {}
-            "--size" => size = next_val(args, &mut i, "--size").parse().unwrap_or(128),
+            "--size" => {
+                size = next_val(args, &mut i, "--size")
+                    .parse()
+                    .unwrap_or_else(|_| usage())
+            }
             "--output" => out = Some(PathBuf::from(next_val(args, &mut i, "--output"))),
             "--json" => json = true,
             other => {
@@ -61,6 +96,7 @@ fn cmd_drain(args: &[String]) {
         }
         i += 1;
     }
+    check_size(size, size);
     let dem = crater_basin_dem(size, size, 1.0);
     let res =
         analyze_drainage(&dem.as_view(), None, &DrainageConfig::default()).unwrap_or_else(|e| {
@@ -130,9 +166,15 @@ fn cmd_swe(args: &[String]) {
     while i < args.len() {
         match args[i].as_str() {
             "--synthetic" => {}
-            "--size" => size = next_val(args, &mut i, "--size").parse().unwrap_or(64),
+            "--size" => {
+                size = next_val(args, &mut i, "--size")
+                    .parse()
+                    .unwrap_or_else(|_| usage())
+            }
             "--duration" => {
-                duration_s = next_val(args, &mut i, "--duration").parse().unwrap_or(10.0)
+                duration_s = next_val(args, &mut i, "--duration")
+                    .parse()
+                    .unwrap_or_else(|_| usage())
             }
             "--output" => out = Some(PathBuf::from(next_val(args, &mut i, "--output"))),
             "--json" => json = true,
@@ -142,6 +184,10 @@ fn cmd_swe(args: &[String]) {
             }
         }
         i += 1;
+    }
+    check_size(size, size);
+    if !duration_s.is_finite() || duration_s < 0.0 {
+        usage();
     }
     let dem = bumpy_lake_dem(size, size, 1.0);
     let init_h: Vec<f64> = dem
@@ -223,7 +269,11 @@ fn cmd_microclimate(args: &[String]) {
         match args[i].as_str() {
             "--synthetic" => {}
             "--gpu" => use_gpu = true,
-            "--size" => size = next_val(args, &mut i, "--size").parse().unwrap_or(64),
+            "--size" => {
+                size = next_val(args, &mut i, "--size")
+                    .parse()
+                    .unwrap_or_else(|_| usage())
+            }
             "--output" => out = Some(PathBuf::from(next_val(args, &mut i, "--output"))),
             "--json" => json = true,
             other => {
@@ -233,6 +283,7 @@ fn cmd_microclimate(args: &[String]) {
         }
         i += 1;
     }
+    check_size(size, size);
     let dem = crater_basin_dem(size, size, 1.0);
     #[cfg(feature = "gpu")]
     if use_gpu {
@@ -317,8 +368,16 @@ fn cmd_river(args: &[String]) {
     while i < args.len() {
         match args[i].as_str() {
             "--synthetic" => {}
-            "--width" => width = next_val(args, &mut i, "--width").parse().unwrap_or(64),
-            "--height" => height = next_val(args, &mut i, "--height").parse().unwrap_or(64),
+            "--width" => {
+                width = next_val(args, &mut i, "--width")
+                    .parse()
+                    .unwrap_or_else(|_| usage())
+            }
+            "--height" => {
+                height = next_val(args, &mut i, "--height")
+                    .parse()
+                    .unwrap_or_else(|_| usage())
+            }
             "--output" => out = Some(PathBuf::from(next_val(args, &mut i, "--output"))),
             "--json" => json = true,
             other => {
@@ -328,6 +387,7 @@ fn cmd_river(args: &[String]) {
         }
         i += 1;
     }
+    check_size(width, height);
     let bed = alpine_streambed_dem(width, height, 1.0);
     let res = solve_river_flow(&bed.as_view(), &RiverConfig::default()).unwrap();
     let hdr = ShfHeader {
@@ -375,7 +435,11 @@ fn cmd_eikonal(args: &[String]) {
     while i < args.len() {
         match args[i].as_str() {
             "--synthetic" => {}
-            "--size" => size = next_val(args, &mut i, "--size").parse().unwrap_or(64),
+            "--size" => {
+                size = next_val(args, &mut i, "--size")
+                    .parse()
+                    .unwrap_or_else(|_| usage())
+            }
             "--output" => out = Some(PathBuf::from(next_val(args, &mut i, "--output"))),
             "--json" => json = true,
             other => {
@@ -385,6 +449,7 @@ fn cmd_eikonal(args: &[String]) {
         }
         i += 1;
     }
+    check_size(size, size);
     let bed = hemispherical_bowl_dem(size, size, 1.0, 4.0, size as f32 * 0.45);
     let res = bake_eikonal_shoal(&bed.as_view(), 5.0, &EikonalConfig::default()).unwrap();
     let hdr = ShfHeader {
@@ -440,7 +505,7 @@ fn cmd_info_verify(args: &[String], verify_only: bool) {
         eprintln!("error: --input is required");
         process::exit(2);
     });
-    let bytes = fs::read(&path).unwrap_or_else(|e| {
+    let bytes = read_shf(&path).unwrap_or_else(|e| {
         eprintln!("error: failed to read {}: {e}", path.display());
         process::exit(1);
     });
@@ -551,4 +616,10 @@ fn main() {
             usage();
         }
     }
+}
+
+#[test]
+fn reject_oversized_stream_even_if_metadata_is_unavailable() {
+    assert!(read_bounded(&[0; 9][..], 8).is_err());
+    assert_eq!(read_bounded(&[0; 8][..], 8).unwrap().len(), 8);
 }

@@ -49,6 +49,13 @@ typedef struct SubHydroHeaderInfo {
     uint64_t payload_len;
 } SubHydroHeaderInfo;
 
+/* All pointers must be aligned. Inputs remain readable and immutable during
+ * the call. Each array occupies one allocation. DEM/bed lengths count floats
+ * and must equal width * height. Non-NULL initial_depth_m supplies dem_len
+ * doubles. Decode length counts bytes. Output points to one writable object
+ * disjoint from inputs. Free each successful buffer exactly once, unchanged,
+ * after all readers finish. Version and thread-local error strings are borrowed.
+ */
 const char *sub_hydroflow_version(void);
 int32_t sub_hydroflow_error_code(void);
 const char *sub_hydroflow_error(void);

@@ -13,6 +13,10 @@ pub const DEFAULT_NODATA_BITS: u32 = 0x7FC0_0000;
 /// Exact maximum cell count enforced by `SHF1` (`16384 x 16384`).
 pub const MAX_CELLS: usize = 268_435_456;
 
+/// Working-set limit for in-memory solvers (up to roughly 1 GiB of scratch).
+/// The SHF1 codec retains its independent, larger wire limit.
+pub const MAX_SOLVER_CELLS: usize = 4_194_304;
+
 /// Exact valid ground area and cell extents preserved across integer-factor DEM downsampling.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SubgridArea {
@@ -46,7 +50,7 @@ impl<'a> GridView<'a> {
             return Err(HydroError::InvalidDimensions);
         }
         let total = w.checked_mul(h).ok_or(HydroError::AllocationLimit)?;
-        if total > MAX_CELLS {
+        if total > MAX_SOLVER_CELLS {
             return Err(HydroError::AllocationLimit);
         }
         if self.values.len() != total {

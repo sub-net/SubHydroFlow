@@ -252,40 +252,185 @@ fn recover_vel(h: f64, q: f64) -> f64 {
     }
 }
 
-/// Solve ponded Green-Ampt implicit equation `F - A * ln(F + A) = rhs` using safeguarded Newton.
-fn solve_ponded_green_ampt(f_start: f64, a_m: f64, rhs: f64, max_dx: f64) -> f64 {
-    let lo = f_start.max(0.0);
-    let mut f = lo + 0.5 * max_dx;
-    let hi = lo + max_dx;
-    for _ in 0..12 {
-        let g = f - a_m * libm::log(f + a_m) - rhs;
-        let dg = f / (f + a_m);
-        if dg > 1e-12 {
-            let next = (f - g / dg).clamp(lo, hi);
-            if libm::fabs(next - f) <= 1e-12 {
-                return next;
-            }
-            f = next;
-        } else {
-            break;
-        }
-    }
-    f
+// Integral of F/(F+A) from F0 to F0+x. log1p avoids subtracting two
+// nearly equal logarithms in short timesteps.
+fn infiltration_time_ks(f0: f64, x: f64, a: f64) -> f64 {
+    x - a * libm::log1p(x / (f0 + a))
 }
 
-fn green_ampt_step(f0: f64, h0: f64, rain_ms: f64, dt: f64, ks_ms: f64, a_m: f64) -> f64 {
-    let avail = h0 + rain_ms * dt;
-    if avail <= 0.0 || ks_ms <= 0.0 {
+fn green_ampt_step(f0: f64, h0: f64, rain: f64, dt: f64, ks: f64, a: f64) -> f64 {
+    let avail = h0 + rain * dt;
+    if avail <= 0.0 || ks <= 0.0 {
         return 0.0;
     }
-    let f_min = f0.max(1e-9);
-    let cap_rate = ks_ms * (1.0 + a_m / f_min);
-    if rain_ms + h0 / dt <= cap_rate {
+    let mut supplied = 0.0;
+    let mut time = dt;
+    // Before capacity falls to the rainfall rate a pond may empty.
+    // If it does, rainfall limits uptake until ponding resumes.
+    if rain > ks {
+        let until_pond = (a * ks / (rain - ks) - f0).clamp(0.0, avail);
+        if until_pond > h0 {
+            let supply_time = (until_pond - h0) / rain;
+            if infiltration_time_ks(f0, until_pond, a) <= ks * supply_time {
+                if until_pond == avail {
+                    return avail;
+                }
+                supplied = until_pond;
+                time -= supply_time;
+            }
+        }
+    }
+    let start = f0 + supplied;
+    let budget = ks * time;
+    let hi = avail - supplied;
+    if infiltration_time_ks(start, hi, a) <= budget {
         return avail;
     }
-    let rhs = f0 - a_m * libm::log(f0 + a_m) + ks_ms * dt;
-    let f1 = solve_ponded_green_ampt(f0, a_m, rhs, avail);
-    (f1 - f0).clamp(0.0, avail)
+    // Since F/(F+A) is increasing, Newton from above stays above the root.
+    let mut x = hi.min(budget + libm::sqrt(budget * (budget + 2.0 * a)));
+    for _ in 0..16 {
+        let residual = infiltration_time_ks(start, x, a) - budget;
+        let next = (x - residual * ((start + x + a) / (start + x))).clamp(0.0, hi);
+        if libm::fabs(next - x) < 1e-14 {
+            x = next;
+            break;
+        }
+        x = next;
+    }
+    (supplied + x).min(avail)
+}
+
+#[derive(Clone, Copy, Default)]
+struct Face {
+    h: f64,
+    normal: f64,
+    tangent: f64,
+    z: f64,
+}
+
+struct Transfer {
+    donor: u32,
+    receiver: u32,
+    volume: f64,
+    qx: f64,
+    qy: f64,
+}
+const EXTERIOR: u32 = u32::MAX;
+
+struct Fluxes {
+    outgoing: Vec<f64>,
+    transfers: Vec<Transfer>,
+    qx: Vec<f64>,
+    qy: Vec<f64>,
+}
+
+impl Fluxes {
+    #[inline]
+    fn face(
+        &mut self,
+        left: Option<(usize, Face)>,
+        right: Option<(usize, Face)>,
+        scale: f64,
+        y: bool,
+        boundary: BoundaryMode,
+    ) {
+        let closed = boundary == BoundaryMode::ClosedReflective;
+        let (l, r, a, b) = match (left, right) {
+            (Some((i, a)), Some((j, b))) => (i as u32, j as u32, a, b),
+            (Some((i, mut a)), None) if a.h > H_DRY => {
+                if !closed {
+                    a.normal = a.normal.max(0.0);
+                }
+                let mut b = a;
+                if closed {
+                    b.normal = -a.normal;
+                }
+                (i as u32, EXTERIOR, a, b)
+            }
+            (None, Some((j, mut b))) if b.h > H_DRY => {
+                if !closed {
+                    b.normal = b.normal.min(0.0);
+                }
+                let mut a = b;
+                if closed {
+                    a.normal = -b.normal;
+                }
+                (EXTERIOR, j as u32, a, b)
+            }
+            _ => return,
+        };
+        let (fh, fnorm, ftan, pl, pr) =
+            hll_hydrostatic_flux(a.h, a.normal, a.tangent, a.z, b.h, b.normal, b.tangent, b.z);
+        let (normal, tangent) = if y {
+            (&mut self.qy, &mut self.qx)
+        } else {
+            (&mut self.qx, &mut self.qy)
+        };
+        let volume = fh * scale;
+        if volume == 0.0 || (closed && (l == EXTERIOR || r == EXTERIOR)) {
+            if l != EXTERIOR {
+                normal[l as usize] -= (fnorm - pl) * scale;
+                tangent[l as usize] -= ftan * scale;
+            }
+            if r != EXTERIOR {
+                normal[r as usize] += (fnorm - pr) * scale;
+                tangent[r as usize] += ftan * scale;
+            }
+            return;
+        }
+        // Hydrostatic pressure corrections belong to the cell, not to the donor.
+        if l != EXTERIOR {
+            normal[l as usize] += pl * scale;
+        }
+        if r != EXTERIOR {
+            normal[r as usize] -= pr * scale;
+        }
+        let (donor, receiver, sign) = if volume > 0.0 {
+            (l, r, 1.0)
+        } else {
+            (r, l, -1.0)
+        };
+        let (qx, qy) = if y { (ftan, fnorm) } else { (fnorm, ftan) };
+        self.outgoing[donor as usize] += volume.abs();
+        self.transfers.push(Transfer {
+            donor,
+            receiver,
+            volume: volume.abs(),
+            qx: sign * qx * scale,
+            qy: sign * qy * scale,
+        });
+    }
+
+    fn apply(&mut self, depth: &[f64], area: &[f64], delta: &mut [f64]) -> f64 {
+        for (i, total) in self.outgoing.iter_mut().enumerate() {
+            let available = depth[i] * area[i];
+            *total = if *total > available {
+                available / *total
+            } else {
+                1.0
+            };
+        }
+        let mut outflow = 0.0;
+        for t in self.transfers.drain(..) {
+            let i = t.donor as usize;
+            let factor = self.outgoing[i];
+            let volume = t.volume * factor;
+            let qx = t.qx * factor;
+            let qy = t.qy * factor;
+            delta[i] -= volume;
+            self.qx[i] -= qx;
+            self.qy[i] -= qy;
+            if t.receiver == EXTERIOR {
+                outflow += volume;
+            } else {
+                let j = t.receiver as usize;
+                delta[j] += volume;
+                self.qx[j] += qx;
+                self.qy[j] += qy;
+            }
+        }
+        outflow
+    }
 }
 
 /// Run the well-balanced 2D MUSCL-Hancock hydrostatic-reconstruction SWE solver.
@@ -297,11 +442,33 @@ pub fn simulate_swe(dem: &GridView<'_>, cfg: &SweConfig) -> Result<SweResult, Hy
     let h = dem.height as usize;
     let len = w * h;
     if let Some(ref init) = cfg.initial_depth_m {
+        if init
+            .iter()
+            .any(|h| !h.is_finite() || *h > f64::from(f32::MAX))
+        {
+            return Err(HydroError::InvalidParameter("invalid initial depth"));
+        }
         if init.len() != len {
             return Err(HydroError::LengthMismatch);
         }
     }
 
+    if let Some(s) = &cfg.subgrid {
+        if s.cell_areas_m2.len() != len || s.col_widths_m.len() != w || s.row_heights_m.len() != h {
+            return Err(HydroError::LengthMismatch);
+        }
+        if s.col_widths_m
+            .iter()
+            .chain(&s.row_heights_m)
+            .any(|x| !x.is_finite() || *x <= 0.0)
+            || s.cell_areas_m2
+                .iter()
+                .enumerate()
+                .any(|(i, x)| !x.is_finite() || *x < 0.0 || (*x == 0.0 && dem.is_valid(i)))
+        {
+            return Err(HydroError::InvalidParameter("invalid subgrid geometry"));
+        }
+    }
     let dx_def = f64::from(dem.cell_size_x_m);
     let dy_def = f64::from(dem.cell_size_y_m);
     let col_w: Vec<f64> = cfg
@@ -366,8 +533,12 @@ pub fn simulate_swe(dem: &GridView<'_>, cfg: &SweConfig) -> Result<SweResult, Hy
     let mut zs = vec![0.0f64; len];
 
     let mut d_h = vec![0.0f64; len];
-    let mut d_qx = vec![0.0f64; len];
-    let mut d_qy = vec![0.0f64; len];
+    let mut flux = Fluxes {
+        outgoing: vec![0.0; len],
+        transfers: Vec::new(),
+        qx: vec![0.0; len],
+        qy: vec![0.0; len],
+    };
 
     let total_s = cfg.total_duration_s();
     let mut t_s = 0.0f64;
@@ -550,138 +721,69 @@ pub fn simulate_swe(dem: &GridView<'_>, cfg: &SweConfig) -> Result<SweResult, Hy
         }
 
         d_h.fill(0.0);
-        d_qx.fill(0.0);
-        d_qy.fill(0.0);
-
-        // 2. X-direction interfaces (one HLL solve per face).
+        flux.qx.fill(0.0);
+        flux.qy.fill(0.0);
+        flux.outgoing.fill(0.0);
+        // Emit each interface once, including exterior and nodata boundaries.
         for (r, &dy) in row_h.iter().enumerate() {
-            for c in 0..=w {
-                let left = (c > 0).then(|| r * w + (c - 1)).filter(|&i| valid[i]);
-                let right = (c < w).then(|| r * w + c).filter(|&i| valid[i]);
-                match (left, right) {
-                    (Some(l), Some(rt)) => {
-                        let (fh, fu, fv, pl, pr) = hll_hydrostatic_flux(
-                            he[l], ue[l], ve[l], ze[l], hw[rt], uw[rt], vw[rt], zw[rt],
-                        );
-                        let fl = dt * dy;
-                        d_h[l] -= fh * fl;
-                        d_qx[l] -= (fu - pl) * fl;
-                        d_qy[l] -= fv * fl;
-                        d_h[rt] += fh * fl;
-                        d_qx[rt] += (fu - pr) * fl;
-                        d_qy[rt] += fv * fl;
-                    }
-                    (Some(l), None) => {
-                        if cfg.boundary == BoundaryMode::OpenOutflow && he[l] > H_DRY {
-                            let u_out = ue[l].max(0.0);
-                            let (fh, fu, fv, pl, _) = hll_hydrostatic_flux(
-                                he[l], u_out, ve[l], ze[l], he[l], u_out, ve[l], ze[l],
-                            );
-                            let fl = dt * dy;
-                            d_h[l] -= fh * fl;
-                            d_qx[l] -= (fu - pl) * fl;
-                            d_qy[l] -= fv * fl;
-                            total_outflow_m3 += fh * fl;
-                        } else if cfg.boundary == BoundaryMode::ClosedReflective && he[l] > H_DRY {
-                            let (fh, fu, fv, pl, _) = hll_hydrostatic_flux(
-                                he[l], ue[l], ve[l], ze[l], he[l], -ue[l], ve[l], ze[l],
-                            );
-                            let fl = dt * dy;
-                            d_h[l] -= fh * fl;
-                            d_qx[l] -= (fu - pl) * fl;
-                            d_qy[l] -= fv * fl;
-                        }
-                    }
-                    (None, Some(rt)) => {
-                        if cfg.boundary == BoundaryMode::OpenOutflow && hw[rt] > H_DRY {
-                            let u_out = uw[rt].min(0.0);
-                            let (fh, fu, fv, _, pr) = hll_hydrostatic_flux(
-                                hw[rt], u_out, vw[rt], zw[rt], hw[rt], u_out, vw[rt], zw[rt],
-                            );
-                            let fl = dt * dy;
-                            d_h[rt] += fh * fl;
-                            d_qx[rt] += (fu - pr) * fl;
-                            d_qy[rt] += fv * fl;
-                            total_outflow_m3 += (-fh) * fl;
-                        } else if cfg.boundary == BoundaryMode::ClosedReflective && hw[rt] > H_DRY {
-                            let (fh, fu, fv, _, pr) = hll_hydrostatic_flux(
-                                hw[rt], -uw[rt], vw[rt], zw[rt], hw[rt], uw[rt], vw[rt], zw[rt],
-                            );
-                            let fl = dt * dy;
-                            d_h[rt] += fh * fl;
-                            d_qx[rt] += (fu - pr) * fl;
-                            d_qy[rt] += fv * fl;
-                        }
-                    }
-                    (None, None) => {}
-                }
+            let mut left = None;
+            for c in 0..w {
+                let i = r * w + c;
+                let right = valid[i].then(|| {
+                    (
+                        i,
+                        Face {
+                            h: hw[i],
+                            normal: uw[i],
+                            tangent: vw[i],
+                            z: zw[i],
+                        },
+                    )
+                });
+                flux.face(left, right, dt * dy, false, cfg.boundary);
+                left = valid[i].then(|| {
+                    (
+                        i,
+                        Face {
+                            h: he[i],
+                            normal: ue[i],
+                            tangent: ve[i],
+                            z: ze[i],
+                        },
+                    )
+                });
             }
+            flux.face(left, None, dt * dy, false, cfg.boundary);
         }
-
-        // 3. Y-direction interfaces (one HLL solve per face).
         for r in 0..=h {
             for (c, &dx) in col_w.iter().enumerate() {
-                let up = (r > 0).then(|| (r - 1) * w + c).filter(|&i| valid[i]);
-                let dn = (r < h).then(|| r * w + c).filter(|&i| valid[i]);
-                match (up, dn) {
-                    (Some(u), Some(d)) => {
-                        let (fh, fv, fu, pu, pd) = hll_hydrostatic_flux(
-                            hs[u], vs[u], us[u], zs[u], hn[d], vn[d], un[d], zn[d],
-                        );
-                        let fl = dt * dx;
-                        d_h[u] -= fh * fl;
-                        d_qx[u] -= fu * fl;
-                        d_qy[u] -= (fv - pu) * fl;
-                        d_h[d] += fh * fl;
-                        d_qx[d] += fu * fl;
-                        d_qy[d] += (fv - pd) * fl;
-                    }
-                    (Some(u), None) => {
-                        if cfg.boundary == BoundaryMode::OpenOutflow && hs[u] > H_DRY {
-                            let v_out = vs[u].max(0.0);
-                            let (fh, fv, fu, pu, _) = hll_hydrostatic_flux(
-                                hs[u], v_out, us[u], zs[u], hs[u], v_out, us[u], zs[u],
-                            );
-                            let fl = dt * dx;
-                            d_h[u] -= fh * fl;
-                            d_qx[u] -= fu * fl;
-                            d_qy[u] -= (fv - pu) * fl;
-                            total_outflow_m3 += fh * fl;
-                        } else if cfg.boundary == BoundaryMode::ClosedReflective && hs[u] > H_DRY {
-                            let (fh, fv, fu, pu, _) = hll_hydrostatic_flux(
-                                hs[u], vs[u], us[u], zs[u], hs[u], -vs[u], us[u], zs[u],
-                            );
-                            let fl = dt * dx;
-                            d_h[u] -= fh * fl;
-                            d_qx[u] -= fu * fl;
-                            d_qy[u] -= (fv - pu) * fl;
-                        }
-                    }
-                    (None, Some(d)) => {
-                        if cfg.boundary == BoundaryMode::OpenOutflow && hn[d] > H_DRY {
-                            let v_out = vn[d].min(0.0);
-                            let (fh, fv, fu, _, pd) = hll_hydrostatic_flux(
-                                hn[d], v_out, un[d], zn[d], hn[d], v_out, un[d], zn[d],
-                            );
-                            let fl = dt * dx;
-                            d_h[d] += fh * fl;
-                            d_qx[d] += fu * fl;
-                            d_qy[d] += (fv - pd) * fl;
-                            total_outflow_m3 += (-fh) * fl;
-                        } else if cfg.boundary == BoundaryMode::ClosedReflective && hn[d] > H_DRY {
-                            let (fh, fv, fu, _, pd) = hll_hydrostatic_flux(
-                                hn[d], -vn[d], un[d], zn[d], hn[d], vn[d], un[d], zn[d],
-                            );
-                            let fl = dt * dx;
-                            d_h[d] += fh * fl;
-                            d_qx[d] += fu * fl;
-                            d_qy[d] += (fv - pd) * fl;
-                        }
-                    }
-                    (None, None) => {}
-                }
+                let i = r * w + c;
+                let up = (r > 0 && valid[i - w]).then(|| {
+                    (
+                        i - w,
+                        Face {
+                            h: hs[i - w],
+                            normal: vs[i - w],
+                            tangent: us[i - w],
+                            z: zs[i - w],
+                        },
+                    )
+                });
+                let down = (r < h && valid[i]).then(|| {
+                    (
+                        i,
+                        Face {
+                            h: hn[i],
+                            normal: vn[i],
+                            tangent: un[i],
+                            z: zn[i],
+                        },
+                    )
+                });
+                flux.face(up, down, dt * dx, true, cfg.boundary);
             }
         }
+        total_outflow_m3 += flux.apply(&depth, &area, &mut d_h);
 
         // 4. Corrector update + rainfall + Green-Ampt infiltration + semi-implicit Manning friction.
         let const_infil_ms = cfg.infiltration_mm_h / 3_600_000.0;
@@ -706,8 +808,8 @@ pub fn simulate_swe(dem: &GridView<'_>, cfg: &SweConfig) -> Result<SweResult, Hy
             let s_bx = -0.5 * GRAVITY * (he[i] + hw[i]) * (ze[i] - zw[i]) * dy * dt;
             let s_by = -0.5 * GRAVITY * (hs[i] + hn[i]) * (zs[i] - zn[i]) * dx * dt;
             let mut h_next = depth[i] + d_h[i] * inv_a;
-            let mut qx_next = qx[i] + (d_qx[i] + s_bx) * inv_a;
-            let mut qy_next = qy[i] + (d_qy[i] + s_by) * inv_a;
+            let mut qx_next = qx[i] + (flux.qx[i] + s_bx) * inv_a;
+            let mut qy_next = qy[i] + (flux.qy[i] + s_by) * inv_a;
 
             if h_next < 0.0 {
                 h_next = 0.0;

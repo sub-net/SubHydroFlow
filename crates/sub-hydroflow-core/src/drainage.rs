@@ -98,7 +98,11 @@ fn step_cell(w: usize, h: usize, i: usize, d: usize) -> Option<usize> {
 }
 
 /// Improved Priority-Flood (`O(m lg m)` heap operations using a plain FIFO queue for pits).
-fn priority_flood_serial(dem: &GridView<'_>, outlets: &[bool], epsilon_m: f32) -> Vec<f32> {
+fn priority_flood_serial(
+    dem: &GridView<'_>,
+    outlets: &[bool],
+    epsilon_m: f32,
+) -> Result<Vec<f32>, HydroError> {
     let w = dem.width as usize;
     let h = dem.height as usize;
     let len = w * h;
@@ -131,26 +135,25 @@ fn priority_flood_serial(dem: &GridView<'_>, outlets: &[bool], epsilon_m: f32) -
                 continue;
             }
             seen[j] = true;
-            let lifted = if epsilon_m > 0.0 {
-                let next = spill_z + epsilon_m;
-                if next > spill_z {
-                    next
-                } else {
-                    f32::from_bits(spill_z.to_bits() + 1)
-                }
-            } else {
-                spill_z
-            };
             if filled[j] <= spill_z {
-                filled[j] = lifted;
-                pit_queue.push_back((filled[j], j));
+                if epsilon_m > 0.0 {
+                    filled[j] = (spill_z + epsilon_m).max(spill_z.next_up());
+                    if !filled[j].is_finite() {
+                        return Err(HydroError::InvalidParameter("spill elevation overflow"));
+                    }
+                    // Raised cells must compete with other spill paths in height order.
+                    heap.push(Reverse((monotone_f32_key(filled[j]), j)));
+                } else {
+                    filled[j] = spill_z;
+                    pit_queue.push_back((spill_z, j));
+                }
             } else {
                 heap.push(Reverse((monotone_f32_key(filled[j]), j)));
             }
         }
     }
 
-    filled
+    Ok(filled)
 }
 
 /// Tiled Priority-Flood (Barnes 2016): solves local tile spill levels and perimeter graph,
@@ -160,7 +163,7 @@ fn priority_flood_tiled(
     outlets: &[bool],
     epsilon_m: f32,
     tile_size: usize,
-) -> Vec<f32> {
+) -> Result<Vec<f32>, HydroError> {
     let w = dem.width as usize;
     let h = dem.height as usize;
     let len = w * h;
@@ -301,7 +304,7 @@ fn priority_flood_tiled(
             }
         }
         if !needs_global {
-            return filled;
+            return Ok(filled);
         }
         for i in 0..len {
             if outlets[i] && dem.is_valid(i) {
@@ -334,7 +337,7 @@ fn priority_flood_tiled(
             }
         }
         let _ = is_border;
-        return g_filled;
+        return Ok(g_filled);
     }
 
     priority_flood_serial(dem, outlets, epsilon_m)
@@ -531,7 +534,7 @@ pub fn analyze_drainage(
         priority_flood_tiled(dem, &outlets, cfg.epsilon_m, cfg.tile_size as usize)
     } else {
         priority_flood_serial(dem, &outlets, cfg.epsilon_m)
-    };
+    }?;
 
     let d8_dir = route_d8_and_flats(dem, &filled, &outlets);
     let area = dem.cell_area_m2();
@@ -649,28 +652,28 @@ pub fn analyze_drainage(
                 }
             }
         }
-        // Topological sweep (breaks tiny equal-height ties using filled elevation descending order).
-        let mut cells_desc: Vec<usize> = (0..len).filter(|&i| dem.is_valid(i)).collect();
-        cells_desc.sort_by(|&a, &b| {
-            monotone_f32_key(filled[b])
-                .cmp(&monotone_f32_key(filled[a]))
-                .then_with(|| a.cmp(&b))
-        });
-        for i in cells_desc {
-            if let Some((n1, n2, w1)) = dinf_links[i] {
-                if n1 == n2 {
-                    dinf_acc[n1] += dinf_acc[i];
-                } else {
-                    if w1 > 0.0 {
-                        dinf_acc[n1] += dinf_acc[i] * w1;
-                    }
-                    if w1 < 1.0 {
-                        dinf_acc[n2] += dinf_acc[i] * (1.0 - w1);
+        // Flat receivers can precede their contributors in either raster or height order.
+        order.clear();
+        order.extend((0..len).filter(|&i| dem.is_valid(i) && dinf_in[i] == 0));
+        let mut cursor = 0;
+        while cursor < order.len() {
+            let i = order[cursor];
+            cursor += 1;
+            if let Some((a, b, weight)) = dinf_links[i] {
+                for (j, fraction) in [(a, weight), (b, 1.0 - weight)] {
+                    if fraction > 0.0 {
+                        dinf_acc[j] += fraction * dinf_acc[i];
+                        dinf_in[j] -= 1;
+                        if dinf_in[j] == 0 {
+                            order.push(j);
+                        }
                     }
                 }
             }
         }
-        let _ = dinf_in;
+        if dinf_in.iter().any(|&n| n != 0) {
+            return Err(HydroError::DrainageCycle);
+        }
         for i in 0..len {
             if dem.is_valid(i) {
                 dinf_flow_acc_m2[i] = dinf_acc[i] as f32;

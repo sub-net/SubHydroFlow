@@ -418,6 +418,58 @@ fn sgp1_header_interop_and_shf1_roundtrip_plus_adversarial() {
     assert_eq!(decoded.layer_bytes(0).unwrap(), dem_bytes.as_slice());
     assert_eq!(decoded.layer_bytes(1).unwrap(), mask_bytes.as_slice());
 
+    assert_eq!(decoded.payload.as_ptr(), encoded[112..].as_ptr());
+    for (pos, value) in [
+        (80, 0u64),
+        (80, 4),
+        (96, 0),
+        (96, 8),
+        (96, u64::MAX - 7),
+        (104, 17),
+    ] {
+        let mut bad = encoded.clone();
+        bad[pos..pos + 8].copy_from_slice(&value.to_le_bytes());
+        let end = bad.len() - 4;
+        let crc = crc32c(&bad[64..end]);
+        bad[end..].copy_from_slice(&crc.to_le_bytes());
+        assert!(decode_shf1(&bad).is_err(), "{pos} / {value}");
+    }
+    let layer = LayerSlice {
+        kind: LayerKind::FilledDem,
+        encoding: LayerEncoding::RawF32,
+        bytes: &dem_bytes,
+    };
+    for invalid in [
+        ShfHeader { flags: 0x80, ..hdr },
+        ShfHeader {
+            frame_count: 2,
+            ..hdr
+        },
+        ShfHeader {
+            width: u32::MAX,
+            height: u32::MAX,
+            ..hdr
+        },
+    ] {
+        assert!(encode_shf1(&invalid, &[layer]).is_err());
+    }
+    for encoding in [
+        LayerEncoding::RawF32,
+        LayerEncoding::RawU8,
+        LayerEncoding::RawRgba16f,
+        LayerEncoding::Sgp1Embedded,
+    ] {
+        assert!(encode_shf1(
+            &hdr,
+            &[LayerSlice {
+                encoding,
+                bytes: &[],
+                ..layer
+            }]
+        )
+        .is_err());
+    }
+
     // Adversarial checks.
     assert_eq!(decode_shf1(&encoded[..10]), Err(HydroError::TruncatedInput));
     let mut bad_magic = encoded.clone();
@@ -433,4 +485,127 @@ fn sgp1_header_interop_and_shf1_roundtrip_plus_adversarial() {
     let new_pcrc = crc32c(&bad_dir[64..dir_end]);
     bad_dir[dir_end..].copy_from_slice(&new_pcrc.to_le_bytes());
     assert_eq!(decode_shf1(&bad_dir), Err(HydroError::UnalignedOffset));
+}
+
+#[test]
+fn dinf_outlets_receive_all_contributions_on_flats_and_pits() {
+    for n in [5, 32] {
+        let mut dem = crater_basin_dem(n, n, 1.0);
+        if n == 5 {
+            dem.values.fill(1.0);
+        }
+        let dr = analyze_drainage(&dem.as_view(), None, &DrainageConfig::default()).unwrap();
+        let sum: f64 = dr
+            .dinf_flow_acc_m2
+            .iter()
+            .zip(&dr.d8_dir)
+            .filter(|(_, d)| **d == D8_OUTLET)
+            .map(|(&a, _)| f64::from(a))
+            .sum();
+        assert!((sum - f64::from(n * n)).abs() < 1e-4, "{sum}");
+    }
+}
+
+#[test]
+fn negative_spill_is_raised_and_overflow_fails() {
+    let mut dem = crater_basin_dem(3, 3, 1.0);
+    let cfg = DrainageConfig {
+        epsilon_m: 1e-12,
+        ..Default::default()
+    };
+    dem.values.fill(-100.0);
+    dem.values[4] = -101.0;
+    assert_eq!(
+        analyze_drainage(&dem.as_view(), None, &cfg).unwrap().filled[4],
+        (-100f32).next_up()
+    );
+    dem.values.fill(f32::MAX);
+    assert!(analyze_drainage(&dem.as_view(), None, &cfg).is_err());
+}
+
+#[test]
+fn wet_front_conserves_each_shared_transfer() {
+    let mut dem = crater_basin_dem(3, 3, 1.0);
+    dem.values.fill(0.0);
+    let mut init = vec![0.0; 9];
+    init[4] = 1.0;
+    for (steps, boundary) in [
+        (1, BoundaryMode::ClosedReflective),
+        (100, BoundaryMode::ClosedReflective),
+        (100, BoundaryMode::OpenOutflow),
+    ] {
+        let r = simulate_swe(
+            &dem.as_view(),
+            &SweConfig {
+                boundary,
+                max_steps: steps,
+                initial_depth_m: Some(init.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!((r.total_final_m3 + r.total_outflow_m3 - 1.0).abs() < 1e-10);
+        if steps == 1 {
+            for j in [1, 3, 5, 7] {
+                assert_eq!(r.depth_m[j], 0.25);
+            }
+        }
+    }
+}
+
+#[test]
+fn ponded_infiltration_integrates_declining_capacity() {
+    let dem = crater_basin_dem(1, 1, 1.0);
+    let r = simulate_swe(
+        &dem.as_view(),
+        &SweConfig {
+            duration_s: 0.1,
+            initial_depth_m: Some(vec![0.5]),
+            green_ampt: Some(GreenAmptParams {
+                suction_head_m: 0.2,
+                moisture_deficit: 0.5,
+                ks_mm_h: 36.0,
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let f = r.total_infiltrated_m3;
+    assert!((f - 0.1 * (f / 0.1).ln_1p() - 1e-6).abs() < 1e-14);
+    assert!((r.total_final_m3 + f - 0.5).abs() < 1e-12);
+}
+
+#[test]
+fn reject_nonfinite_water_and_wave_directions() {
+    let dem = crater_basin_dem(1, 1, 1.0);
+    for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(simulate_swe(
+            &dem.as_view(),
+            &SweConfig {
+                initial_depth_m: Some(vec![v]),
+                ..Default::default()
+            }
+        )
+        .is_err());
+        assert!(bake_eikonal_shoal(
+            &dem.as_view(),
+            0.0,
+            &EikonalConfig {
+                wave_dir: [1.0, v as f32],
+                ..Default::default()
+            }
+        )
+        .is_err());
+    }
+}
+
+#[test]
+fn oversized_solver_grids_fail_before_allocating() {
+    let dem = crater_basin_dem(1, 1, 1.0);
+    let grid = GridView {
+        width: MAX_SOLVER_CELLS as u32 + 1,
+        ..dem.as_view()
+    };
+    assert_eq!(grid.validate(), Err(HydroError::AllocationLimit));
+    assert!(extract_river_splines(&[], &[], usize::MAX, 2).is_empty());
 }

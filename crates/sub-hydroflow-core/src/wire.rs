@@ -22,6 +22,9 @@ pub const MAX_FRAMES: u32 = 4096;
 /// Maximum payload region size in bytes (`2 GiB`).
 pub const MAX_PAYLOAD_BYTES: u64 = 2_147_483_648;
 
+pub const MAX_SHF1_BYTES: u64 =
+    MAX_PAYLOAD_BYTES + (SHF1_HEADER_BYTES + MAX_LAYERS * SHF1_LAYER_ENTRY_BYTES + 4) as u64;
+
 pub const FLAG_HAS_NODATA: u8 = 1 << 0;
 pub const FLAG_HAS_SUBGRID_AREA: u8 = 1 << 1;
 pub const FLAG_TIME_SERIES: u8 = 1 << 2;
@@ -135,15 +138,15 @@ pub struct LayerSlice<'a> {
     pub bytes: &'a [u8],
 }
 
-/// Owned decoded `SHF1` container.
+/// Payload-borrowing decoded `SHF1` container.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ShfContainer {
+pub struct ShfContainer<'a> {
     pub header: ShfHeader,
     pub entries: Vec<LayerEntry>,
-    pub payload: Vec<u8>,
+    pub payload: &'a [u8],
 }
 
-impl ShfContainer {
+impl ShfContainer<'_> {
     /// Borrow the raw bytes for a decoded layer index.
     pub fn layer_bytes(&self, index: usize) -> Option<&[u8]> {
         let entry = self.entries.get(index)?;
@@ -176,9 +179,40 @@ pub fn pack_u32_le(values: &[u32]) -> Vec<u8> {
     out
 }
 
+fn validate_layer(
+    encoding: LayerEncoding,
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    frames: u32,
+) -> Result<(), HydroError> {
+    let stride = match encoding {
+        LayerEncoding::RawF32 => 4,
+        LayerEncoding::RawRgba16f => 8,
+        LayerEncoding::RawU8 => 1,
+        LayerEncoding::Sgp1Embedded => {
+            let meta = crate::parse_sgp1_grid_meta(bytes)?;
+            if bytes.len() <= 64
+                || (meta.width, meta.height, meta.frame_count) != (width, height, frames)
+            {
+                return Err(HydroError::LengthMismatch);
+            }
+            return Ok(());
+        }
+    };
+    let expected = u64::from(width) * u64::from(height) * u64::from(frames) * stride;
+    if bytes.len() as u64 != expected {
+        return Err(HydroError::LengthMismatch);
+    }
+    Ok(())
+}
+
 /// Encode an `SHF1` container with 64-byte header, 8-byte-aligned Layer Directory,
 /// 8-byte-aligned layer payloads, and trailing CRC32C over `[64 .. 64 + dir_len + payload_len]`.
 pub fn encode_shf1(header: &ShfHeader, layers: &[LayerSlice<'_>]) -> Result<Vec<u8>, HydroError> {
+    if header.flags & !0x0f != 0 {
+        return Err(HydroError::InvalidParameter("unsupported shf1 flags"));
+    }
     let w = header.width as usize;
     let h = header.height as usize;
     if w == 0 || h == 0 {
@@ -212,6 +246,13 @@ pub fn encode_shf1(header: &ShfHeader, layers: &[LayerSlice<'_>]) -> Result<Vec<
     let mut payload_len = 0usize;
     let mut entries = Vec::with_capacity(layers.len());
     for layer in layers {
+        validate_layer(
+            layer.encoding,
+            layer.bytes,
+            header.width,
+            header.height,
+            header.frame_count,
+        )?;
         let aligned_off = align8(payload_len).ok_or(HydroError::AllocationLimit)?;
         let next = aligned_off
             .checked_add(layer.bytes.len())
@@ -229,7 +270,9 @@ pub fn encode_shf1(header: &ShfHeader, layers: &[LayerSlice<'_>]) -> Result<Vec<
     }
 
     let total_len = SHF1_HEADER_BYTES + dir_len + payload_len + 4;
-    let mut buf = Vec::with_capacity(total_len);
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(total_len)
+        .map_err(|_| HydroError::AllocationLimit)?;
     buf.extend_from_slice(&SHF1_MAGIC);
     buf.push(SHF1_VERSION);
     buf.push(header.flags);
@@ -271,7 +314,7 @@ pub fn encode_shf1(header: &ShfHeader, layers: &[LayerSlice<'_>]) -> Result<Vec<
 }
 
 /// Decode and fully verify an `SHF1` container (magic, version, bounds, alignment, header & payload CRC32C).
-pub fn decode_shf1(bytes: &[u8]) -> Result<ShfContainer, HydroError> {
+pub fn decode_shf1(bytes: &[u8]) -> Result<ShfContainer<'_>, HydroError> {
     if bytes.len() < SHF1_HEADER_BYTES + 4 {
         return Err(HydroError::TruncatedInput);
     }
@@ -362,7 +405,8 @@ pub fn decode_shf1(bytes: &[u8]) -> Result<ShfContainer, HydroError> {
         return Err(HydroError::CrcMismatch);
     }
 
-    let mut entries = Vec::with_capacity(layer_count as usize);
+    let payload = &bytes[SHF1_HEADER_BYTES + dir_len..trailer_pos];
+    let mut entries: Vec<LayerEntry> = Vec::with_capacity(layer_count as usize);
     for idx in 0..layer_count as usize {
         let base = SHF1_HEADER_BYTES + idx * SHF1_LAYER_ENTRY_BYTES;
         let kind = LayerKind::from_u32(read_u32(bytes, base))?;
@@ -376,6 +420,19 @@ pub fn decode_shf1(bytes: &[u8]) -> Result<ShfContainer, HydroError> {
         if end > payload_len {
             return Err(HydroError::TruncatedInput);
         }
+        if entries
+            .iter()
+            .any(|e| off < e.payload_offset + e.payload_len && e.payload_offset < end)
+        {
+            return Err(HydroError::InvalidParameter("overlapping SHF1 layers"));
+        }
+        validate_layer(
+            encoding,
+            &payload[off as usize..end as usize],
+            width,
+            height,
+            frame_count,
+        )?;
         entries.push(LayerEntry {
             kind,
             encoding,
@@ -383,9 +440,6 @@ pub fn decode_shf1(bytes: &[u8]) -> Result<ShfContainer, HydroError> {
             payload_len: len,
         });
     }
-
-    let payload_start = SHF1_HEADER_BYTES + dir_len;
-    let payload = bytes[payload_start..trailer_pos].to_vec();
 
     Ok(ShfContainer {
         header: ShfHeader {

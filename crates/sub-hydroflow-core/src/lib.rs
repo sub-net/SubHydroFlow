@@ -28,7 +28,7 @@ pub use drainage::{
 pub use eikonal::{airy_fixed_frequency, bake_eikonal_shoal, EikonalConfig, EikonalResult};
 pub use grid::{
     downsample_dem, f16_to_f32, f32_to_f16, parse_sgp1_grid_meta, GridView, OwnedGrid,
-    Sgp1HeaderView, SubgridArea, DEFAULT_NODATA_BITS, MAX_CELLS,
+    Sgp1HeaderView, SubgridArea, DEFAULT_NODATA_BITS, MAX_CELLS, MAX_SOLVER_CELLS,
 };
 pub use microclimate::{
     analyze_microclimate, beam_from_total_factor, clear_sky_diffuse_fraction, MicroclimateConfig,
@@ -42,7 +42,7 @@ pub use swe::{
 pub use wire::{
     decode_shf1, encode_shf1, pack_f32_le, pack_u32_le, LayerEncoding, LayerEntry, LayerKind,
     LayerSlice, ShfContainer, ShfHeader, FLAG_HAS_NODATA, FLAG_HAS_SUBGRID_AREA, FLAG_TIME_SERIES,
-    FLAG_USES_DINF, MAX_FRAMES, MAX_LAYERS, MAX_PAYLOAD_BYTES, SHF1_HEADER_BYTES,
+    FLAG_USES_DINF, MAX_FRAMES, MAX_LAYERS, MAX_PAYLOAD_BYTES, MAX_SHF1_BYTES, SHF1_HEADER_BYTES,
     SHF1_LAYER_ENTRY_BYTES, SHF1_MAGIC, SHF1_VERSION,
 };
 

@@ -91,7 +91,7 @@ pub fn bake_eikonal_shoal(
         ));
     }
     let dir_len = libm::hypot(f64::from(cfg.wave_dir[0]), f64::from(cfg.wave_dir[1]));
-    if dir_len < 1e-6 {
+    if !dir_len.is_finite() || dir_len < 1e-6 {
         return Err(HydroError::InvalidParameter("wave_dir must be non-zero"));
     }
     let bx = f64::from(cfg.wave_dir[0]) / dir_len;

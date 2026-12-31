@@ -361,8 +361,9 @@ pub fn extract_river_splines(
 ) -> Vec<RiverSpline> {
     if width == 0
         || height == 0
-        || flow_mask.len() != width * height
-        || heights.len() != width * height
+        || width.checked_mul(height) != Some(flow_mask.len())
+        || heights.len() != flow_mask.len()
+        || flow_mask.len() > crate::MAX_SOLVER_CELLS
     {
         return Vec::new();
     }
