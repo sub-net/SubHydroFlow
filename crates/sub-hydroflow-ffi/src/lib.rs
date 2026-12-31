@@ -96,11 +96,16 @@ fn map_err(e: HydroError) -> i32 {
     set_error(code, e.to_string())
 }
 
-fn write_buf(out: *mut SubHydroBuffer, mut vec: Vec<u8>) {
-    vec.shrink_to_fit();
-    let ptr = vec.as_mut_ptr();
-    let len = vec.len();
-    std::mem::forget(vec);
+fn write_buf(out: *mut SubHydroBuffer, vec: Vec<u8>) {
+    let mut boxed = vec.into_boxed_slice();
+    let len = boxed.len();
+    let ptr = if len == 0 {
+        ptr::null_mut()
+    } else {
+        let p = boxed.as_mut_ptr();
+        let _ = Box::into_raw(boxed);
+        p
+    };
     unsafe {
         *out = SubHydroBuffer { data: ptr, len };
     }
@@ -145,7 +150,8 @@ pub extern "C" fn sub_hydroflow_error() -> *const c_char {
 pub unsafe extern "C" fn sub_hydroflow_free(buf: SubHydroBuffer) {
     if !buf.data.is_null() && buf.len > 0 {
         unsafe {
-            let _ = Vec::from_raw_parts(buf.data, buf.len, buf.len);
+            let slice_ptr = ptr::slice_from_raw_parts_mut(buf.data, buf.len);
+            let _ = Box::from_raw(slice_ptr);
         }
     }
 }

@@ -26,33 +26,88 @@ fn json_f64(cfg_json: &str, key: &str, default: f64) -> f64 {
     val[..end].parse::<f64>().unwrap_or(default)
 }
 
-/// Validate an `SGP1` header and return an `SHF1` header metadata JSON string.
+/// Validate a 64-byte `SGP1` 2D grid header and return its metadata as JSON.
 #[wasm_bindgen]
-pub fn analyze_drainage_sgp1(sgp: &[u8], _cfg_json: &str) -> Result<Vec<u8>, JsValue> {
+pub fn parse_sgp1_header_json(sgp: &[u8]) -> Result<String, JsValue> {
     let meta = parse_sgp1_grid_meta(sgp).map_err(|e| JsValue::from_str(&e.to_string()))?;
-    // Encode a validated zero-length-style single-byte metadata acknowledgement layer in SHF1
-    // until callers supply decoded float tile buffers via `simulate_swe_step_f32` or `analyze_microclimate_f32`.
+    Ok(format!(
+        "{{\"version\":{},\"width\":{},\"height\":{},\"tile_size\":{},\"cell_size_x_m\":{},\"cell_size_y_m\":{},\"origin_bottom_left\":{}}}",
+        meta.version,
+        meta.width,
+        meta.height,
+        meta.tile_size,
+        meta.cell_size_x_m,
+        meta.cell_size_y_m,
+        meta.origin_bottom_left
+    ))
+}
+
+/// Run Priority-Flood depression filling, D8/D-infinity routing, and TWI on decoded `f32` DEM cells.
+#[wasm_bindgen]
+pub fn analyze_drainage_f32(
+    dem: &[f32],
+    w: u32,
+    h: u32,
+    cell_m: f32,
+    cfg_json: &str,
+) -> Result<Vec<u8>, JsValue> {
+    let view = GridView {
+        width: w,
+        height: h,
+        origin_x_m: 0.0,
+        origin_y_m: f64::from(h) * f64::from(cell_m),
+        cell_size_x_m: cell_m,
+        cell_size_y_m: cell_m,
+        nodata_bits: DEFAULT_NODATA_BITS,
+        values: dem,
+    };
+    let epsilon_m = json_f64(cfg_json, "epsilon_m", 0.0) as f32;
+    let res = analyze_drainage(
+        &view,
+        None,
+        &DrainageConfig {
+            epsilon_m,
+            compute_dinf: true,
+            tile_size: 0,
+        },
+    )
+    .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    let filled_b = pack_f32_le(&res.filled);
+    let dep_b = pack_f32_le(&res.depression_depth_m);
+    let twi_b = pack_f32_le(&res.twi);
     let hdr = ShfHeader {
-        flags: if meta.has_nodata { FLAG_HAS_NODATA } else { 0 },
+        flags: FLAG_HAS_NODATA | FLAG_USES_DINF,
         boundary_mode: BoundaryMode::OpenOutflow,
-        width: meta.width,
-        height: meta.height,
-        layer_count: 1,
+        width: w,
+        height: h,
+        layer_count: 3,
         frame_count: 1,
-        origin_x_m: meta.origin_x_m,
-        origin_y_m: meta.origin_y_m,
-        cell_size_x_m: meta.cell_size_x_m,
-        cell_size_y_m: meta.cell_size_y_m,
-        nodata_bits: meta.nodata_bits,
+        origin_x_m: 0.0,
+        origin_y_m: view.origin_y_m,
+        cell_size_x_m: cell_m,
+        cell_size_y_m: cell_m,
+        nodata_bits: DEFAULT_NODATA_BITS,
         payload_len: 0,
     };
     encode_shf1(
         &hdr,
-        &[LayerSlice {
-            kind: LayerKind::FilledDem,
-            encoding: LayerEncoding::Sgp1Embedded,
-            bytes: sgp,
-        }],
+        &[
+            LayerSlice {
+                kind: LayerKind::FilledDem,
+                encoding: LayerEncoding::RawF32,
+                bytes: &filled_b,
+            },
+            LayerSlice {
+                kind: LayerKind::DepDepth,
+                encoding: LayerEncoding::RawF32,
+                bytes: &dep_b,
+            },
+            LayerSlice {
+                kind: LayerKind::Twi,
+                encoding: LayerEncoding::RawF32,
+                bytes: &twi_b,
+            },
+        ],
     )
     .map_err(|e| JsValue::from_str(&e.to_string()))
 }

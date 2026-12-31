@@ -221,10 +221,13 @@ pub fn parse_sgp1_grid_meta(sgp: &[u8]) -> Result<Sgp1HeaderView, HydroError> {
         return Err(HydroError::CrcMismatch);
     }
     let version = sgp[4];
-    if version != 1 {
+    if !(1..=4).contains(&version) {
         return Err(HydroError::UnsupportedVersion(version));
     }
     let flags = sgp[5];
+    if (flags & (1 << 4)) != 0 {
+        return Err(HydroError::UnsupportedOrientation);
+    }
     let tile_shift = sgp[7];
     if !(6..=8).contains(&tile_shift) {
         return Err(HydroError::InvalidParameter(

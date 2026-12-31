@@ -348,10 +348,10 @@ fn river_flowmap_and_eikonal_flat_bed() {
 
 #[test]
 fn sgp1_header_interop_and_shf1_roundtrip_plus_adversarial() {
-    // Synthesize a valid 64-byte SGP1 header for zero-copy GridView metadata parsing.
+    // Synthesize a valid 64-byte SGP1 v4 header for zero-copy GridView metadata parsing.
     let mut sgp = [0u8; 64];
     sgp[0..4].copy_from_slice(b"SGP1");
-    sgp[4] = 1;
+    sgp[4] = 4;
     sgp[5] = 0; // ORIGIN_TOP_LEFT
     sgp[7] = 7; // tile_size = 128
     sgp[8..12].copy_from_slice(&4u32.to_le_bytes());
@@ -371,6 +371,14 @@ fn sgp1_header_interop_and_shf1_roundtrip_plus_adversarial() {
     let tile = [1.0f32; 16];
     let gview = GridView::from_sgp1_tile(&meta, &tile).expect("zero-copy view");
     assert_eq!(gview.values.as_ptr(), tile.as_ptr());
+
+    // Reject SGP1 v5 volumetric 3D flag in 2D GridView parser.
+    let mut sgp_v5 = sgp;
+    sgp_v5[4] = 5;
+    sgp_v5[5] = 1 << 4;
+    let crc_v5 = crc32c(&sgp_v5[0..60]);
+    sgp_v5[60..64].copy_from_slice(&crc_v5.to_le_bytes());
+    assert!(parse_sgp1_grid_meta(&sgp_v5).is_err());
 
     // SHF1 round-trip with multiple layers.
     let dem_bytes = pack_f32_le(&tile);
