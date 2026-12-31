@@ -24,7 +24,7 @@ fn hll(a:vec4<f32>, b:vec4<f32>)->Flux {
     let g=params.consts.w;
     let dry=params.extra.x;
     let h=max(vec2<f32>(a.x+a.w,b.x+b.w)-max(a.w,b.w),vec2<f32>(0.0));
-    let p=0.5*g*(h*h-vec2<f32>(a.x*a.x,b.x*b.x));
+    let p=0.5*g*h*h;
     if (all(h<=vec2<f32>(dry))) {return Flux(vec3<f32>(0.0),p);}
     let c=sqrt(g*h);
     var sl=min(a.y-c.x,b.y-c.y);
@@ -61,6 +61,9 @@ fn outward(i:u32,d:u32,j:u32)->vec4<f32> {
         if (params.dims.z==1u) { b=a; b.y=-a.y; }
         else { a.y=sign*max(sign*a.y,0.0); b=a; }
     }
+    if (a.y==0.0 && b.y==0.0 && a.z==b.z && a.x+a.w==b.x+b.w) {
+        return vec4<f32>(0.0);
+    }
     let flux=hll(select(b,a,positive),select(a,b,positive));
     let scale=sign*params.consts.z/select(params.consts.x,params.consts.y,d>=2u);
     return scale*vec4<f32>(flux.f,select(flux.correction.y,flux.correction.x,positive));
@@ -87,14 +90,15 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>) {
     for (var d=0u;d<4u;d++) {
         let j=neighbor(i,d);
         let f=outward(i,d,j);
-        let q=f.xyz*limit[select(i,j,f.x<0.0)];
+        let q=f.xyz*select(limit[select(i,j,f.x<0.0)],1.0,f.x==0.0);
         let delta=vec3<f32>(q.x,q.y-f.w,q.z);
         next-=select(delta,delta.xzy,d>=2u);
     }
     let a=faces[4u*i]; let b=faces[4u*i+1u];
     let c=faces[4u*i+2u]; let e=faces[4u*i+3u];
+    // Combine the bed slope and pressure gradient as a free-surface jump.
     let coeff=0.5*params.consts.w*params.consts.z;
-    next.y-=coeff*(b.x+a.x)*(b.w-a.w)/params.consts.x;
-    next.z-=coeff*(e.x+c.x)*(e.w-c.w)/params.consts.y;
+    next.y-=coeff*(b.x+a.x)*((b.x+b.w)-(a.x+a.w))/params.consts.x;
+    next.z-=coeff*(e.x+c.x)*((e.x+e.w)-(c.x+c.w))/params.consts.y;
     state_out[i]=vec4<f32>(max(next.x,0.0),next.yz,st.w);
 }

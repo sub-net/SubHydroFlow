@@ -305,116 +305,134 @@ pub fn analyze_microclimate(
     let r120_r = libm::round(120.0 / dy).max(1.0) as usize;
     let r120_c = libm::round(120.0 / dx).max(1.0) as usize;
 
-    struct RowMicro {
-        svf: Vec<f32>,
-        beam: Vec<f32>,
-        solar: Vec<f32>,
-        cap: Vec<f32>,
-        slope: Vec<f32>,
-    }
-    let compute_row = |r: usize| -> RowMicro {
-        let mut svf_r = vec![f32::NAN; w];
-        let mut beam_r = vec![f32::NAN; w];
-        let mut solar_r = vec![f32::NAN; w];
-        let mut cap_r = vec![f32::NAN; w];
-        let mut slope_r = vec![f32::NAN; w];
-
-        for c in 0..w {
-            let i = r * w + c;
-            if !dem.is_valid(i) {
-                continue;
+    let clean: Vec<_> = (0..len)
+        .map(|i| {
+            if dem.is_valid(i) {
+                dem.values[i]
+            } else {
+                f32::NEG_INFINITY
             }
-            let z0 = dem.values[i];
-            let dz_de = dem.horn_derivative(r, c, false);
-            let dz_ds = dem.horn_derivative(r, c, true);
-            let dz_dn = -dz_ds;
-            let slope = libm::hypot(dz_de, dz_dn);
-            let s_rad = libm::atan(slope);
-            slope_r[c] = s_rad as f32;
-
-            // ENU surface normal normalized.
-            let norm_inv = 1.0 / libm::sqrt(dz_de * dz_de + dz_dn * dz_dn + 1.0);
-            let nx = (-dz_de * norm_inv) as f32;
-            let ny = (-dz_dn * norm_inv) as f32;
-            let nz = norm_inv as f32;
-
-            let mut svf_sum = 0.0f64;
-            let mut dir_acc = 0.0f64;
-
-            for (az_k, steps) in ray_table.iter().enumerate() {
-                let mut max_tan = 0.0f32;
-                let ri = r as isize;
-                let ci = c as isize;
-                for &(dc, dr, inv_d) in steps {
-                    let nr = ri + dr;
-                    let nc = ci + dc;
-                    if nr < 0 || nc < 0 || nr >= h as isize || nc >= w as isize {
+        })
+        .collect();
+    let mut svf = vec![f32::NAN; len];
+    let mut beam_factor = vec![f32::NAN; len];
+    let mut solar_factor = vec![f32::NAN; len];
+    let mut cold_air_pooling = vec![f32::NAN; len];
+    let mut slope_rad = vec![f32::NAN; len];
+    type Row<'a> = (
+        &'a mut [f32],
+        &'a mut [f32],
+        &'a mut [f32],
+        &'a mut [f32],
+        &'a mut [f32],
+    );
+    let compute_row = |(r, (svf_r, beam_r, solar_r, cap_r, slope_r)): (usize, Row<'_>)| {
+        const BLOCK: usize = 128;
+        for start in (0..w).step_by(BLOCK) {
+            let end = (start + BLOCK).min(w);
+            let mut slopes = [[0.0f32; BLOCK]; NUM_AZIMUTHS];
+            for (tans, steps) in slopes.iter_mut().zip(&ray_table) {
+                for &(dc, dr, inv) in steps {
+                    let Some(nr) = r.checked_add_signed(dr).filter(|&y| y < h) else {
+                        break;
+                    };
+                    let lo = start.max((-dc).max(0) as usize);
+                    let hi = end.min(w.saturating_sub(dc.max(0) as usize));
+                    if lo >= hi {
                         break;
                     }
-                    let ni = (nr as usize) * w + (nc as usize);
-                    if !dem.is_valid(ni) {
-                        continue;
-                    }
-                    let tan_a = (dem.values[ni] - z0) * inv_d;
-                    if tan_a > max_tan {
-                        max_tan = tan_a;
-                    }
+                    let j = nr * w + lo.wrapping_add_signed(dc);
+                    crate::simd::horizon(
+                        &mut tans[lo - start..hi - start],
+                        &clean[r * w + lo..r * w + hi],
+                        &clean[j..j + hi - lo],
+                        inv,
+                    );
                 }
-                let mt = f64::from(max_tan);
-                svf_sum += 1.0 / (1.0 + mt * mt);
+            }
+            for c in start..end {
+                let i = r * w + c;
+                if !dem.is_valid(i) {
+                    continue;
+                }
+                let dz_de = dem.horn_derivative(r, c, false);
+                let dz_ds = dem.horn_derivative(r, c, true);
+                let dz_dn = -dz_ds;
+                let slope = libm::hypot(dz_de, dz_dn);
+                let s_rad = libm::atan(slope);
+                slope_r[c] = s_rad as f32;
 
-                for sun in &catalog.bins[az_k] {
-                    if sun.tan_alt > max_tan {
-                        let cos_i = (nx * sun.sx + ny * sun.sy + nz * sun.sz).max(0.0);
-                        if cos_i > 0.0 {
-                            dir_acc += f64::from(sun.i_bn) * f64::from(cos_i);
+                // ENU surface normal normalized.
+                let norm_inv = 1.0 / libm::sqrt(dz_de * dz_de + dz_dn * dz_dn + 1.0);
+                let nx = (-dz_de * norm_inv) as f32;
+                let ny = (-dz_dn * norm_inv) as f32;
+                let nz = norm_inv as f32;
+
+                let mut svf_sum = 0.0f64;
+                let mut dir_acc = 0.0f64;
+
+                for (az_k, tans) in slopes.iter().enumerate() {
+                    let max_tan = tans[c - start];
+                    let mt = f64::from(max_tan);
+                    svf_sum += 1.0 / (1.0 + mt * mt);
+
+                    for sun in &catalog.bins[az_k] {
+                        if sun.tan_alt > max_tan {
+                            let cos_i = (nx * sun.sx + ny * sun.sy + nz * sun.sz).max(0.0);
+                            if cos_i > 0.0 {
+                                dir_acc += f64::from(sun.i_bn) * f64::from(cos_i);
+                            }
                         }
                     }
                 }
+
+                let svf_val = (svf_sum / NUM_AZIMUTHS as f64).clamp(0.0, 1.0);
+                let beam_val = (dir_acc / catalog.e_flat_dir).clamp(0.0, 2.5);
+                let total_val = ((dir_acc + svf_val * catalog.e_flat_diff) / catalog.e_flat_total)
+                    .clamp(0.0, 2.5);
+
+                // Cold-air pooling index in [0, 1].
+                let def40 = box_mean_deficit(dem, &sat_sum, &sat_cnt, r40_r, r40_c, r, c);
+                let def120 = box_mean_deficit(dem, &sat_sum, &sat_cnt, r120_r, r120_c, r, c);
+                let dep = f64::from(dep_depth[i].max(0.0));
+                let rel_term = (def40 / 4.0).clamp(0.0, 1.0) * 0.40
+                    + (def120 / 10.0).clamp(0.0, 1.0) * 0.35
+                    + (dep / 1.5).clamp(0.0, 1.0) * 0.25;
+                let stagnation = libm::exp(-s_rad / STAGNATION_SLOPE_RAD);
+                let cap_val = (rel_term * (0.35 + 0.65 * stagnation)).clamp(0.0, 1.0);
+
+                svf_r[c] = svf_val as f32;
+                beam_r[c] = beam_val as f32;
+                solar_r[c] = total_val as f32;
+                cap_r[c] = cap_val as f32;
             }
-
-            let svf_val = (svf_sum / NUM_AZIMUTHS as f64).clamp(0.0, 1.0);
-            let beam_val = (dir_acc / catalog.e_flat_dir).clamp(0.0, 2.5);
-            let total_val =
-                ((dir_acc + svf_val * catalog.e_flat_diff) / catalog.e_flat_total).clamp(0.0, 2.5);
-
-            // Cold-air pooling index in [0, 1].
-            let def40 = box_mean_deficit(dem, &sat_sum, &sat_cnt, r40_r, r40_c, r, c);
-            let def120 = box_mean_deficit(dem, &sat_sum, &sat_cnt, r120_r, r120_c, r, c);
-            let dep = f64::from(dep_depth[i].max(0.0));
-            let rel_term = (def40 / 4.0).clamp(0.0, 1.0) * 0.40
-                + (def120 / 10.0).clamp(0.0, 1.0) * 0.35
-                + (dep / 1.5).clamp(0.0, 1.0) * 0.25;
-            let stagnation = libm::exp(-s_rad / STAGNATION_SLOPE_RAD);
-            let cap_val = (rel_term * (0.35 + 0.65 * stagnation)).clamp(0.0, 1.0);
-
-            svf_r[c] = svf_val as f32;
-            beam_r[c] = beam_val as f32;
-            solar_r[c] = total_val as f32;
-            cap_r[c] = cap_val as f32;
-        }
-        RowMicro {
-            svf: svf_r,
-            beam: beam_r,
-            solar: solar_r,
-            cap: cap_r,
-            slope: slope_r,
         }
     };
-
     #[cfg(feature = "parallel")]
-    let rows: Vec<_> = {
+    {
         use rayon::prelude::*;
-        (0..h).into_par_iter().map(compute_row).collect()
-    };
+        (
+            svf.par_chunks_mut(w),
+            beam_factor.par_chunks_mut(w),
+            solar_factor.par_chunks_mut(w),
+            cold_air_pooling.par_chunks_mut(w),
+            slope_rad.par_chunks_mut(w),
+        )
+            .into_par_iter()
+            .enumerate()
+            .for_each(compute_row);
+    }
     #[cfg(not(feature = "parallel"))]
-    let rows: Vec<_> = (0..h).map(compute_row).collect();
-
-    let mut svf = Vec::with_capacity(len);
-    let mut beam_factor = Vec::with_capacity(len);
-    let mut solar_factor = Vec::with_capacity(len);
-    let mut cold_air_pooling = Vec::with_capacity(len);
-    let mut slope_rad = Vec::with_capacity(len);
+    for (r, ((((a, b), c), d), e)) in svf
+        .chunks_mut(w)
+        .zip(beam_factor.chunks_mut(w))
+        .zip(solar_factor.chunks_mut(w))
+        .zip(cold_air_pooling.chunks_mut(w))
+        .zip(slope_rad.chunks_mut(w))
+        .enumerate()
+    {
+        compute_row((r, (a, b, c, d, e)));
+    }
 
     let mut valid_n = 0usize;
     let mut s_svf = 0.0f64;
@@ -423,32 +441,16 @@ pub fn analyze_microclimate(
     let mut s_cap = 0.0f64;
     let mut max_cap = 0.0f64;
 
-    for row in rows {
-        let RowMicro {
-            svf: svf_r,
-            beam: beam_r,
-            solar: solar_r,
-            cap: cap_r,
-            slope: slope_r,
-        } = row;
-        for c in 0..w {
-            if svf_r[c].is_finite() {
-                valid_n += 1;
-                s_svf += f64::from(svf_r[c]);
-                s_beam += f64::from(beam_r[c]);
-                s_solar += f64::from(solar_r[c]);
-                let cv = f64::from(cap_r[c]);
-                s_cap += cv;
-                if cv > max_cap {
-                    max_cap = cv;
-                }
-            }
+    for i in 0..len {
+        if svf[i].is_finite() {
+            valid_n += 1;
+            s_svf += f64::from(svf[i]);
+            s_beam += f64::from(beam_factor[i]);
+            s_solar += f64::from(solar_factor[i]);
+            let cv = f64::from(cold_air_pooling[i]);
+            s_cap += cv;
+            max_cap = max_cap.max(cv);
         }
-        svf.extend_from_slice(&svf_r);
-        beam_factor.extend_from_slice(&beam_r);
-        solar_factor.extend_from_slice(&solar_r);
-        cold_air_pooling.extend_from_slice(&cap_r);
-        slope_rad.extend_from_slice(&slope_r);
     }
 
     let inv_n = if valid_n > 0 {

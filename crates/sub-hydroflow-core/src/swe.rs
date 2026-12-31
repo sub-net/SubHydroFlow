@@ -176,17 +176,6 @@ pub struct SweResult {
     pub simulated_s: f64,
 }
 
-#[inline]
-fn minmod(a: f64, b: f64) -> f64 {
-    if a * b <= 0.0 {
-        0.0
-    } else if libm::fabs(a) < libm::fabs(b) {
-        a
-    } else {
-        b
-    }
-}
-
 /// HLL Riemann flux for normal direction `(u_n, u_t)` with hydrostatic reconstruction.
 #[allow(clippy::too_many_arguments)]
 #[inline]
@@ -203,8 +192,8 @@ fn hll_hydrostatic_flux(
     let z_star = zl.max(zr);
     let hl_s = (hl + zl - z_star).max(0.0);
     let hr_s = (hr + zr - z_star).max(0.0);
-    let p_l = 0.5 * GRAVITY * (hl_s * hl_s - hl * hl);
-    let p_r = 0.5 * GRAVITY * (hr_s * hr_s - hr * hr);
+    let p_l = 0.5 * GRAVITY * hl_s * hl_s;
+    let p_r = 0.5 * GRAVITY * hr_s * hr_s;
 
     if hl_s <= H_DRY && hr_s <= H_DRY {
         return (0.0, 0.0, 0.0, p_l, p_r);
@@ -317,7 +306,25 @@ struct Transfer {
 }
 const EXTERIOR: u32 = u32::MAX;
 
+#[derive(Clone, Copy, Default)]
+struct Link {
+    l: u32,
+    r: u32,
+    scale: f64,
+    y: bool,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct Batch {
+    fields: [[f64; 8]; 8],
+    links: [Link; 8],
+    count: usize,
+    vectorize: bool,
+}
+
 struct Fluxes {
+    batch: Batch,
     outgoing: Vec<f64>,
     transfers: Vec<Transfer>,
     qx: Vec<f64>,
@@ -359,8 +366,62 @@ impl Fluxes {
             }
             _ => return,
         };
-        let (fh, fnorm, ftan, pl, pr) =
-            hll_hydrostatic_flux(a.h, a.normal, a.tangent, a.z, b.h, b.normal, b.tangent, b.z);
+        // With the face pressure folded into the source below, a stationary
+        // common surface contributes exactly zero to all three residuals.
+        if a.normal == 0.0 && b.normal == 0.0 && a.tangent == b.tangent && a.h + a.z == b.h + b.z {
+            return;
+        }
+        let link = Link {
+            l,
+            r,
+            scale,
+            y,
+            closed,
+        };
+        if self.batch.vectorize {
+            let k = self.batch.count;
+            self.batch.links[k] = link;
+            for (dst, v) in self
+                .batch
+                .fields
+                .iter_mut()
+                .zip([a.h, a.normal, a.tangent, a.z, b.h, b.normal, b.tangent, b.z])
+            {
+                dst[k] = v;
+            }
+            self.batch.count += 1;
+            if k == 7 {
+                self.flush();
+            }
+        } else {
+            self.scatter(
+                link,
+                hll_hydrostatic_flux(a.h, a.normal, a.tangent, a.z, b.h, b.normal, b.tangent, b.z),
+            );
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.batch.count == 0 {
+            return;
+        }
+        let [fh, fu, fv, pl, pr] = crate::simd::wide_hll(&self.batch.fields);
+        for k in 0..self.batch.count {
+            self.scatter(self.batch.links[k], (fh[k], fu[k], fv[k], pl[k], pr[k]));
+        }
+        self.batch.count = 0;
+    }
+
+    #[inline]
+    fn scatter(&mut self, link: Link, flux: (f64, f64, f64, f64, f64)) {
+        let Link {
+            l,
+            r,
+            scale,
+            y,
+            closed,
+        } = link;
+        let (fh, fnorm, ftan, pl, pr) = flux;
         let (normal, tangent) = if y {
             (&mut self.qy, &mut self.qx)
         } else {
@@ -402,6 +463,7 @@ impl Fluxes {
     }
 
     fn apply(&mut self, depth: &[f64], area: &[f64], delta: &mut [f64]) -> f64 {
+        self.flush();
         for (i, total) in self.outgoing.iter_mut().enumerate() {
             let available = depth[i] * area[i];
             *total = if *total > available {
@@ -514,26 +576,20 @@ pub fn simulate_swe(dem: &GridView<'_>, cfg: &SweConfig) -> Result<SweResult, Hy
         }
     }
 
-    // Reconstructed MUSCL-Hancock interface states: [west, east, north, south] per cell.
-    let mut hw = vec![0.0f64; len];
-    let mut he = vec![0.0f64; len];
-    let mut hn = vec![0.0f64; len];
-    let mut hs = vec![0.0f64; len];
-    let mut uw = vec![0.0f64; len];
-    let mut ue = vec![0.0f64; len];
-    let mut un = vec![0.0f64; len];
-    let mut us = vec![0.0f64; len];
-    let mut vw = vec![0.0f64; len];
-    let mut ve = vec![0.0f64; len];
-    let mut vn = vec![0.0f64; len];
-    let mut vs = vec![0.0f64; len];
-    let mut zw = vec![0.0f64; len];
-    let mut ze = vec![0.0f64; len];
-    let mut zn = vec![0.0f64; len];
-    let mut zs = vec![0.0f64; len];
-
+    // Stream one row tile at a time. Only the previous southern faces
+    // and one eastern face are live across reconstruction boundaries.
+    let mut south = vec![None; w];
+    let mut eta = vec![0.0; len];
+    const TILE: usize = 256;
+    let mut slopes = [[0.0; TILE]; 8];
+    let mut vx = vec![0.0; len];
+    let mut vy = vec![0.0; len];
     let mut d_h = vec![0.0f64; len];
     let mut flux = Fluxes {
+        batch: Batch {
+            vectorize: crate::simd::has_wide_hll(),
+            ..Default::default()
+        },
         outgoing: vec![0.0; len],
         transfers: Vec::new(),
         qx: vec![0.0; len],
@@ -541,6 +597,9 @@ pub fn simulate_swe(dem: &GridView<'_>, cfg: &SweConfig) -> Result<SweResult, Hy
     };
 
     let total_s = cfg.total_duration_s();
+    if !total_s.is_finite() {
+        return Err(HydroError::InvalidParameter("total duration overflow"));
+    }
     let mut t_s = 0.0f64;
     let mut steps = 0usize;
     let mut total_rainfall_m3 = 0.0f64;
@@ -551,15 +610,18 @@ pub fn simulate_swe(dem: &GridView<'_>, cfg: &SweConfig) -> Result<SweResult, Hy
 
     while t_s < total_s - 1e-12 && steps < cfg.max_steps {
         let (rain_ms, until_bound) = cfg.rainfall_at(t_s, total_s);
+        crate::simd::velocity(&mut vx, &depth, &qx);
+        crate::simd::velocity(&mut vy, &depth, &qy);
         let mut min_dt = MAX_DT_S.min(until_bound).max(1e-9);
         for (r, &rh) in row_h.iter().enumerate() {
             for (c, &cw) in col_w.iter().enumerate() {
                 let i = r * w + c;
-                if !valid[i] || depth[i] <= H_DRY {
+                eta[i] = depth[i] + z[i];
+                if depth[i] <= H_DRY {
                     continue;
                 }
-                let u = recover_vel(depth[i], qx[i]);
-                let v = recover_vel(depth[i], qy[i]);
+                let u = vx[i];
+                let v = vy[i];
                 let wave = libm::sqrt(GRAVITY * depth[i]);
                 let sx = libm::fabs(u) + wave;
                 let sy = libm::fabs(v) + wave;
@@ -571,217 +633,183 @@ pub fn simulate_swe(dem: &GridView<'_>, cfg: &SweConfig) -> Result<SweResult, Hy
                 }
             }
         }
-        let dt = min_dt.min(total_s - t_s).max(1e-9);
+        let dt = min_dt.max(1e-9).min(total_s - t_s);
         let half_dt = 0.5 * dt;
-
-        // 1. MUSCL slope-limited reconstruction + well-balanced Hancock half-step predictor.
-        for (r, &dy) in row_h.iter().enumerate() {
-            for (c, &dx) in col_w.iter().enumerate() {
-                let i = r * w + c;
-                if !valid[i] {
-                    continue;
-                }
-                let hi = depth[i];
-                let zi = z[i];
-                let etai = hi + zi;
-                let ui = recover_vel(hi, qx[i]);
-                let vi = recover_vel(hi, qy[i]);
-
-                let dry_cell = hi <= H_DRY;
-                let (d_eta_x, d_zx, d_ux, d_vx) = if dry_cell {
-                    (0.0, 0.0, 0.0, 0.0)
-                } else {
-                    let li = if c > 0 && valid[i - 1] && depth[i - 1] > H_DRY {
-                        Some(i - 1)
-                    } else {
-                        None
-                    };
-                    let ri = if c + 1 < w && valid[i + 1] && depth[i + 1] > H_DRY {
-                        Some(i + 1)
-                    } else {
-                        None
-                    };
-                    match (li, ri) {
-                        (Some(l), Some(rt)) => {
-                            let ul = recover_vel(depth[l], qx[l]);
-                            let ur = recover_vel(depth[rt], qx[rt]);
-                            let vl = recover_vel(depth[l], qy[l]);
-                            let vr = recover_vel(depth[rt], qy[rt]);
-                            (
-                                minmod(etai - (depth[l] + z[l]), (depth[rt] + z[rt]) - etai),
-                                minmod(zi - z[l], z[rt] - zi),
-                                minmod(ui - ul, ur - ui),
-                                minmod(vi - vl, vr - vi),
-                            )
-                        }
-                        _ => (0.0, 0.0, 0.0, 0.0),
-                    }
-                };
-                let (d_eta_y, d_zy, d_uy, d_vy) = if dry_cell {
-                    (0.0, 0.0, 0.0, 0.0)
-                } else {
-                    let ni = if r > 0 && valid[i - w] && depth[i - w] > H_DRY {
-                        Some(i - w)
-                    } else {
-                        None
-                    };
-                    let si = if r + 1 < h && valid[i + w] && depth[i + w] > H_DRY {
-                        Some(i + w)
-                    } else {
-                        None
-                    };
-                    match (ni, si) {
-                        (Some(n), Some(s)) => {
-                            let un_ = recover_vel(depth[n], qx[n]);
-                            let us_ = recover_vel(depth[s], qx[s]);
-                            let vn_ = recover_vel(depth[n], qy[n]);
-                            let vs_ = recover_vel(depth[s], qy[s]);
-                            (
-                                minmod(etai - (depth[n] + z[n]), (depth[s] + z[s]) - etai),
-                                minmod(zi - z[n], z[s] - zi),
-                                minmod(ui - un_, us_ - ui),
-                                minmod(vi - vn_, vs_ - vi),
-                            )
-                        }
-                        _ => (0.0, 0.0, 0.0, 0.0),
-                    }
-                };
-
-                // Positivity-preserving clamp on bed/free-surface slopes so lake-at-rest stays exact.
-                let mut dzx = d_zx;
-                let mut dzy = d_zy;
-                if d_eta_x == 0.0 && ui == 0.0 && vi == 0.0 {
-                    // Preserve exact lake-at-rest even over steep submerged bumps.
-                    let max_z = hi * 1.99;
-                    dzx = dzx.clamp(-max_z, max_z);
-                } else {
-                    let dhx = d_eta_x - dzx;
-                    if hi - 0.5 * libm::fabs(dhx) < 0.0 {
-                        dzx = d_eta_x;
-                    }
-                }
-                if d_eta_y == 0.0 && ui == 0.0 && vi == 0.0 {
-                    let max_z = hi * 1.99;
-                    dzy = dzy.clamp(-max_z, max_z);
-                } else {
-                    let dhy = d_eta_y - dzy;
-                    if hi - 0.5 * libm::fabs(dhy) < 0.0 {
-                        dzy = d_eta_y;
-                    }
-                }
-
-                let zw_i = zi - 0.5 * dzx;
-                let ze_i = zi + 0.5 * dzx;
-                let zn_i = zi - 0.5 * dzy;
-                let zs_i = zi + 0.5 * dzy;
-
-                let hw0 = (etai - 0.5 * d_eta_x - zw_i).max(0.0);
-                let he0 = (etai + 0.5 * d_eta_x - ze_i).max(0.0);
-                let hn0 = (etai - 0.5 * d_eta_y - zn_i).max(0.0);
-                let hs0 = (etai + 0.5 * d_eta_y - zs_i).max(0.0);
-
-                // Well-balanced Hancock half-step update: bed-slope source cancels `0.5*g*h^2`
-                // pressure gradient identically whenever `eta = const` and `u = v = 0`.
-                let d_h_half = -half_dt
-                    * ((he0 * (ui + 0.5 * d_ux) - hw0 * (ui - 0.5 * d_ux)) / dx
-                        + (hs0 * (vi + 0.5 * d_vy) - hn0 * (vi - 0.5 * d_vy)) / dy);
-                let d_u_half =
-                    -half_dt * (ui * d_ux / dx + vi * d_uy / dy + GRAVITY * d_eta_x / dx);
-                let d_v_half =
-                    -half_dt * (ui * d_vx / dx + vi * d_vy / dy + GRAVITY * d_eta_y / dy);
-
-                let (dh_p, du_p, dv_p) = if hw0 + d_h_half >= 0.0
-                    && he0 + d_h_half >= 0.0
-                    && hn0 + d_h_half >= 0.0
-                    && hs0 + d_h_half >= 0.0
-                    && !dry_cell
-                {
-                    (d_h_half, d_u_half, d_v_half)
-                } else {
-                    (0.0, 0.0, 0.0)
-                };
-
-                zw[i] = zw_i;
-                ze[i] = ze_i;
-                zn[i] = zn_i;
-                zs[i] = zs_i;
-                hw[i] = hw0 + dh_p;
-                he[i] = he0 + dh_p;
-                hn[i] = hn0 + dh_p;
-                hs[i] = hs0 + dh_p;
-                uw[i] = (ui - 0.5 * d_ux + du_p).clamp(-MAX_SPEED_MS, MAX_SPEED_MS);
-                ue[i] = (ui + 0.5 * d_ux + du_p).clamp(-MAX_SPEED_MS, MAX_SPEED_MS);
-                un[i] = (ui - 0.5 * d_uy + du_p).clamp(-MAX_SPEED_MS, MAX_SPEED_MS);
-                us[i] = (ui + 0.5 * d_uy + du_p).clamp(-MAX_SPEED_MS, MAX_SPEED_MS);
-                vw[i] = (vi - 0.5 * d_vx + dv_p).clamp(-MAX_SPEED_MS, MAX_SPEED_MS);
-                ve[i] = (vi + 0.5 * d_vx + dv_p).clamp(-MAX_SPEED_MS, MAX_SPEED_MS);
-                vn[i] = (vi - 0.5 * d_vy + dv_p).clamp(-MAX_SPEED_MS, MAX_SPEED_MS);
-                vs[i] = (vi + 0.5 * d_vy + dv_p).clamp(-MAX_SPEED_MS, MAX_SPEED_MS);
-            }
-        }
 
         d_h.fill(0.0);
         flux.qx.fill(0.0);
         flux.qy.fill(0.0);
         flux.outgoing.fill(0.0);
-        // Emit each interface once, including exterior and nodata boundaries.
+        south.fill(None);
+        // 1. MUSCL slope-limited reconstruction + well-balanced Hancock half-step predictor.
         for (r, &dy) in row_h.iter().enumerate() {
             let mut left = None;
-            for c in 0..w {
-                let i = r * w + c;
-                let right = valid[i].then(|| {
-                    (
-                        i,
-                        Face {
-                            h: hw[i],
-                            normal: uw[i],
-                            tangent: vw[i],
-                            z: zw[i],
-                        },
-                    )
-                });
-                flux.face(left, right, dt * dy, false, cfg.boundary);
-                left = valid[i].then(|| {
-                    (
-                        i,
-                        Face {
-                            h: he[i],
-                            normal: ue[i],
-                            tangent: ve[i],
-                            z: ze[i],
-                        },
-                    )
-                });
+            for start in (0..w).step_by(TILE) {
+                let end = (start + TILE).min(w);
+                let first = r * w + start;
+                for (d, field) in [&eta, &z, &vx, &vy].into_iter().enumerate() {
+                    let lo = start.max(1);
+                    let hi = end.min(w - 1);
+                    if hi > lo {
+                        let j = r * w + lo;
+                        let k = r * w + hi;
+                        crate::simd::slope(
+                            &mut slopes[d][lo - start..hi - start],
+                            &field[j - 1..k - 1],
+                            &field[j..k],
+                            &field[j + 1..k + 1],
+                        );
+                    }
+                    if r > 0 && r + 1 < h {
+                        let last = r * w + end;
+                        crate::simd::slope(
+                            &mut slopes[d + 4][..end - start],
+                            &field[first - w..last - w],
+                            &field[first..last],
+                            &field[first + w..last + w],
+                        );
+                    }
+                }
+                for (offset, &dx) in col_w[start..end].iter().enumerate() {
+                    let c = start + offset;
+                    let i = first + offset;
+                    if !valid[i] {
+                        flux.face(left.take(), None, dt * dy, false, cfg.boundary);
+                        flux.face(south[c].take(), None, dt * dx, true, cfg.boundary);
+                        continue;
+                    }
+                    let hi = depth[i];
+                    let zi = z[i];
+                    let etai = hi + zi;
+                    let ui = vx[i];
+                    let vi = vy[i];
+
+                    let dry_cell = hi <= H_DRY;
+                    // Invalid cells retain zero depth. Disable both slopes at dry
+                    // interfaces after computing independent contiguous lane batches.
+                    let limited = |d: usize| {
+                        (
+                            slopes[d][offset],
+                            slopes[d + 1][offset],
+                            slopes[d + 2][offset],
+                            slopes[d + 3][offset],
+                        )
+                    };
+                    let (d_eta_x, d_zx, d_ux, d_vx) = if !dry_cell
+                        && c > 0
+                        && c + 1 < w
+                        && depth[i - 1] > H_DRY
+                        && depth[i + 1] > H_DRY
+                    {
+                        limited(0)
+                    } else {
+                        (0.0, 0.0, 0.0, 0.0)
+                    };
+                    let (d_eta_y, d_zy, d_uy, d_vy) = if !dry_cell
+                        && r > 0
+                        && r + 1 < h
+                        && depth[i - w] > H_DRY
+                        && depth[i + w] > H_DRY
+                    {
+                        limited(4)
+                    } else {
+                        (0.0, 0.0, 0.0, 0.0)
+                    };
+
+                    // Positivity-preserving clamp on bed/free-surface slopes so lake-at-rest stays exact.
+                    let mut dzx = d_zx;
+                    let mut dzy = d_zy;
+                    if d_eta_x == 0.0 && ui == 0.0 && vi == 0.0 {
+                        // Preserve exact lake-at-rest even over steep submerged bumps.
+                        let max_z = hi * 1.99;
+                        dzx = dzx.clamp(-max_z, max_z);
+                    } else {
+                        let dhx = d_eta_x - dzx;
+                        if hi - 0.5 * libm::fabs(dhx) < 0.0 {
+                            dzx = d_eta_x;
+                        }
+                    }
+                    if d_eta_y == 0.0 && ui == 0.0 && vi == 0.0 {
+                        let max_z = hi * 1.99;
+                        dzy = dzy.clamp(-max_z, max_z);
+                    } else {
+                        let dhy = d_eta_y - dzy;
+                        if hi - 0.5 * libm::fabs(dhy) < 0.0 {
+                            dzy = d_eta_y;
+                        }
+                    }
+
+                    let zw_i = zi - 0.5 * dzx;
+                    let ze_i = zi + 0.5 * dzx;
+                    let zn_i = zi - 0.5 * dzy;
+                    let zs_i = zi + 0.5 * dzy;
+
+                    let hw0 = (etai - 0.5 * d_eta_x - zw_i).max(0.0);
+                    let he0 = (etai + 0.5 * d_eta_x - ze_i).max(0.0);
+                    let hn0 = (etai - 0.5 * d_eta_y - zn_i).max(0.0);
+                    let hs0 = (etai + 0.5 * d_eta_y - zs_i).max(0.0);
+
+                    // Well-balanced Hancock half-step update: bed-slope source cancels `0.5*g*h^2`
+                    // pressure gradient identically whenever `eta = const` and `u = v = 0`.
+                    let d_h_half = -half_dt
+                        * ((he0 * (ui + 0.5 * d_ux) - hw0 * (ui - 0.5 * d_ux)) / dx
+                            + (hs0 * (vi + 0.5 * d_vy) - hn0 * (vi - 0.5 * d_vy)) / dy);
+                    let d_u_half =
+                        -half_dt * (ui * d_ux / dx + vi * d_uy / dy + GRAVITY * d_eta_x / dx);
+                    let d_v_half =
+                        -half_dt * (ui * d_vx / dx + vi * d_vy / dy + GRAVITY * d_eta_y / dy);
+
+                    let (dh_p, du_p, dv_p) = if hw0 + d_h_half >= 0.0
+                        && he0 + d_h_half >= 0.0
+                        && hn0 + d_h_half >= 0.0
+                        && hs0 + d_h_half >= 0.0
+                        && !dry_cell
+                    {
+                        (d_h_half, d_u_half, d_v_half)
+                    } else {
+                        (0.0, 0.0, 0.0)
+                    };
+
+                    let speed = |v: f64| v.clamp(-MAX_SPEED_MS, MAX_SPEED_MS);
+                    let west = Face {
+                        h: hw0 + dh_p,
+                        normal: speed(ui - 0.5 * d_ux + du_p),
+                        tangent: speed(vi - 0.5 * d_vx + dv_p),
+                        z: zw_i,
+                    };
+                    let east = Face {
+                        h: he0 + dh_p,
+                        normal: speed(ui + 0.5 * d_ux + du_p),
+                        tangent: speed(vi + 0.5 * d_vx + dv_p),
+                        z: ze_i,
+                    };
+                    let north = Face {
+                        h: hn0 + dh_p,
+                        normal: speed(vi - 0.5 * d_vy + dv_p),
+                        tangent: speed(ui - 0.5 * d_uy + du_p),
+                        z: zn_i,
+                    };
+                    let next = Face {
+                        h: hs0 + dh_p,
+                        normal: speed(vi + 0.5 * d_vy + dv_p),
+                        tangent: speed(ui + 0.5 * d_uy + du_p),
+                        z: zs_i,
+                    };
+                    // Combine cell pressure and bed slope analytically:
+                    // -(he²-hw²) - (he+hw)(ze-zw) = -(he+hw) Δη.
+                    // This avoids cancellation error over a stationary lake.
+                    flux.qx[i] = -0.5 * GRAVITY * (east.h + west.h) * d_eta_x * dy * dt;
+                    flux.qy[i] = -0.5 * GRAVITY * (next.h + north.h) * d_eta_y * dx * dt;
+                    flux.face(left, Some((i, west)), dt * dy, false, cfg.boundary);
+                    flux.face(south[c], Some((i, north)), dt * dx, true, cfg.boundary);
+                    left = Some((i, east));
+                    south[c] = Some((i, next));
+                }
             }
             flux.face(left, None, dt * dy, false, cfg.boundary);
         }
-        for r in 0..=h {
-            for (c, &dx) in col_w.iter().enumerate() {
-                let i = r * w + c;
-                let up = (r > 0 && valid[i - w]).then(|| {
-                    (
-                        i - w,
-                        Face {
-                            h: hs[i - w],
-                            normal: vs[i - w],
-                            tangent: us[i - w],
-                            z: zs[i - w],
-                        },
-                    )
-                });
-                let down = (r < h && valid[i]).then(|| {
-                    (
-                        i,
-                        Face {
-                            h: hn[i],
-                            normal: vn[i],
-                            tangent: un[i],
-                            z: zn[i],
-                        },
-                    )
-                });
-                flux.face(up, down, dt * dx, true, cfg.boundary);
-            }
+        for (face, &dx) in south.iter().zip(&col_w) {
+            flux.face(*face, None, dt * dx, true, cfg.boundary);
         }
         total_outflow_m3 += flux.apply(&depth, &area, &mut d_h);
 
@@ -798,18 +826,10 @@ pub fn simulate_swe(dem: &GridView<'_>, cfg: &SweConfig) -> Result<SweResult, Hy
             if !valid[i] || area[i] <= 0.0 {
                 continue;
             }
-            let r = i / w;
-            let c = i % w;
-            let dx = col_w[c];
-            let dy = row_h[r];
             let inv_a = 1.0 / area[i];
-            // Exact Audusse-Berthon-Chalons cell-centered bed-slope source term cancelling
-            // interior pressure difference `0.5 * g * (he^2 - hw^2)` at lake-at-rest.
-            let s_bx = -0.5 * GRAVITY * (he[i] + hw[i]) * (ze[i] - zw[i]) * dy * dt;
-            let s_by = -0.5 * GRAVITY * (hs[i] + hn[i]) * (zs[i] - zn[i]) * dx * dt;
             let mut h_next = depth[i] + d_h[i] * inv_a;
-            let mut qx_next = qx[i] + (flux.qx[i] + s_bx) * inv_a;
-            let mut qy_next = qy[i] + (flux.qy[i] + s_by) * inv_a;
+            let mut qx_next = qx[i] + flux.qx[i] * inv_a;
+            let mut qy_next = qy[i] + flux.qy[i] * inv_a;
 
             if h_next < 0.0 {
                 h_next = 0.0;
@@ -848,6 +868,11 @@ pub fn simulate_swe(dem: &GridView<'_>, cfg: &SweConfig) -> Result<SweResult, Hy
             qy[i] = qy_next;
         }
 
+        if t_s + dt <= t_s {
+            return Err(HydroError::InvalidParameter(
+                "timestep below time resolution",
+            ));
+        }
         t_s += dt;
         steps += 1;
     }
@@ -893,4 +918,46 @@ pub fn simulate_swe(dem: &GridView<'_>, cfg: &SweConfig) -> Result<SweResult, Hy
         steps,
         simulated_s: t_s,
     })
+}
+
+#[cfg(all(
+    test,
+    feature = "simd",
+    target_arch = "x86_64",
+    target_feature = "sse2"
+))]
+#[test]
+fn simd_parity_hll_wet_dry_and_transcritical_faces() {
+    if !crate::simd::has_wide_hll() {
+        return;
+    }
+    let mut fields = [[0.0; 8]; 8];
+    let mut seed = 53u32;
+    for _ in 0..128 {
+        for (row, field) in fields.iter_mut().enumerate() {
+            for value in field {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let x = f64::from(seed) / f64::from(u32::MAX);
+                *value = match row % 4 {
+                    0 => {
+                        if x < 0.25 {
+                            0.0
+                        } else {
+                            2.0 * x
+                        }
+                    }
+                    3 => x - 0.5,
+                    _ => 14.0 * x - 7.0,
+                };
+            }
+        }
+        let batch = crate::simd::wide_hll(&fields);
+        for lane in 0..8 {
+            let [hl, ul, vl, zl, hr, ur, vr, zr] = fields.map(|row| row[lane]);
+            let (h, u, v, l, r) = hll_hydrostatic_flux(hl, ul, vl, zl, hr, ur, vr, zr);
+            for (field, reference) in batch.iter().zip([h, u, v, l, r]) {
+                assert!((field[lane] - reference).abs() <= 1e-13 * reference.abs().max(1.0));
+            }
+        }
+    }
 }

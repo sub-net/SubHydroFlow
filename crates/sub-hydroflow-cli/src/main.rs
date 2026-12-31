@@ -21,7 +21,7 @@ fn usage() -> ! {
          \tsub-hydroflow eikonal --synthetic [--size N] [--output FILE] [--json]\n\
          \tsub-hydroflow info --input FILE [--json]\n\
          \tsub-hydroflow verify --input FILE\n\
-         \tsub-hydroflow bench [--json]",
+         \tsub-hydroflow bench [--json] [--original]",
         env!("CARGO_PKG_VERSION")
     );
     process::exit(2);
@@ -597,13 +597,94 @@ fn cmd_bench(args: &[String]) {
     let _ = bake_eikonal_shoal(&ek_dem.as_view(), 5.0, &EikonalConfig::default()).unwrap();
     let ek_ms = t4.elapsed().as_secs_f64() * 1000.0;
 
+    // Keep an identical five-case workload available for wall-time comparisons.
+    let mut extra = String::new();
+    if !args.iter().any(|a| a == "--original") {
+        use std::{fmt::Write, hint::black_box};
+        let mut record = |key: &str, start: Instant| {
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            if json {
+                write!(extra, ",\"{key}_ms\":{ms:.3}").unwrap();
+            } else {
+                write!(extra, " {key}={ms:.3}ms").unwrap();
+            }
+        };
+        let start = Instant::now();
+        black_box(
+            analyze_drainage(
+                &pf_dem.as_view(),
+                None,
+                &DrainageConfig {
+                    tile_size: 64,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        record("priority_flood_tiled_512", start);
+        let big = crater_basin_dem(1024, 1024, 1.0);
+        let start = Instant::now();
+        black_box(
+            analyze_drainage(
+                &big.as_view(),
+                None,
+                &DrainageConfig {
+                    tile_size: 128,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        record("priority_flood_tiled_1024", start);
+        let mut holes = mc_dem;
+        for v in holes.values.iter_mut().step_by(19) {
+            *v = f32::NAN;
+        }
+        let start = Instant::now();
+        black_box(analyze_microclimate(&holes.as_view(), &MicroclimateConfig::default()).unwrap());
+        record("microclimate_nodata_256", start);
+        let mut front = swe_dem;
+        front.values.fill(0.0);
+        let initial = (0..128 * 128)
+            .map(|i| if i % 128 < 64 { 1.0 } else { 0.0 })
+            .collect();
+        let start = Instant::now();
+        let result = simulate_swe(
+            &front.as_view(),
+            &SweConfig {
+                initial_depth_m: Some(initial),
+                max_steps: 200,
+                duration_s: 100.0,
+                boundary: BoundaryMode::ClosedReflective,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        record("swe_wet_dry_128x200", start);
+        assert_eq!(result.steps, 200);
+        assert!((result.total_final_m3 - result.total_initial_m3).abs() <= 1e-6);
+        let bytes = pack_f32_le(&big.values);
+        let start = Instant::now();
+        black_box(crc32c(black_box(&bytes)));
+        record("crc32c_4mib", start);
+        let start = Instant::now();
+        black_box(
+            big.values
+                .iter()
+                .copied()
+                .map(f32_to_f16)
+                .collect::<Vec<_>>(),
+        );
+        record("f16_pack_1024", start);
+    }
+
     if json {
         println!(
-            "{{\"priority_flood_512_ms\":{pf_ms:.3},\"swe_128x{}_ms\":{swe_ms:.3},\"swe_steps\":{},\"microclimate_256_ms\":{mc_ms:.3},\"river_128x64_ms\":{rv_ms:.3},\"eikonal_256_ms\":{ek_ms:.3}}}",
+            "{{\"priority_flood_512_ms\":{pf_ms:.3},\"swe_128x{}_ms\":{swe_ms:.3},\"swe_steps\":{},\"microclimate_256_ms\":{mc_ms:.3},\"river_128x64_ms\":{rv_ms:.3},\"eikonal_256_ms\":{ek_ms:.3}{extra}}}",
             swe_res.steps, swe_res.steps
         );
     } else {
-        println!("bench: pf_512={pf_ms:.2}ms swe_128x{}={swe_ms:.2}ms micro_256={mc_ms:.2}ms river_128x64={rv_ms:.2}ms eikonal_256={ek_ms:.2}ms", swe_res.steps);
+        println!("bench: pf_512={pf_ms:.2}ms swe_128x{}={swe_ms:.2}ms micro_256={mc_ms:.2}ms river_128x64={rv_ms:.2}ms eikonal_256={ek_ms:.2}ms{extra}", swe_res.steps);
     }
 }
 

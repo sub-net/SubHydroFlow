@@ -196,7 +196,13 @@ pub fn solve_river_flow(bed: &GridView<'_>, cfg: &RiverConfig) -> Result<RiverRe
             inv_cond[i] = 1.0 / cond;
         }
 
-        let mut weights = vec![[0.0f32; 4]; lw * lh];
+        // Each colour has a separate padded plane. Vertical neighbours have
+        // the same packed column, horizontal neighbours differ by at most one.
+        let pitch = lw.div_ceil(2) + 2;
+        let size = pitch * (lh + 2);
+        let packed = |x: usize, y: usize| (y + 1) * pitch + 1 + x / 2;
+        let mut weights: [[Vec<f32>; 5]; 2] =
+            core::array::from_fn(|_| core::array::from_fn(|_| vec![0.0; size]));
         for y in 0..lh {
             for x in 0..lw {
                 let idx = y * lw + x;
@@ -227,7 +233,12 @@ pub fn solve_river_flow(bed: &GridView<'_>, cfg: &RiverConfig) -> Result<RiverRe
                     for slot in &mut ws {
                         *slot *= inv;
                     }
-                    weights[idx] = ws;
+                    let planes = &mut weights[(x + y) & 1];
+                    let j = packed(x, y);
+                    for (plane, w) in planes.iter_mut().zip(ws) {
+                        plane[j] = w;
+                    }
+                    planes[4][j] = 1.72;
                 }
             }
         }
@@ -245,35 +256,35 @@ pub fn solve_river_flow(bed: &GridView<'_>, cfg: &RiverConfig) -> Result<RiverRe
             }
         }
 
-        let omega = 1.72f32;
+        let mut colors = [vec![0.0; size], vec![0.0; size]];
+        for y in 0..lh {
+            for x in 0..lw {
+                colors[(x + y) & 1][packed(x, y)] = lpsi[y * lw + x];
+            }
+        }
         for _ in 0..passes {
-            for color in 0..2 {
+            for (color, planes) in weights.iter().enumerate() {
+                let [red, black] = &mut colors;
+                let (out, source) = if color == 0 {
+                    (red, black)
+                } else {
+                    (black, red)
+                };
                 for y in 0..lh {
-                    for x in 0..lw {
-                        if (x + y) & 1 != color {
-                            continue;
-                        }
-                        let idx = y * lw + x;
-                        if mask[idx] >= 2 {
-                            continue;
-                        }
-                        let ws = weights[idx];
-                        let mut avg = 0.0f32;
-                        if y > 0 {
-                            avg += ws[0] * lpsi[idx - lw];
-                        }
-                        if y + 1 < lh {
-                            avg += ws[1] * lpsi[idx + lw];
-                        }
-                        if x > 0 {
-                            avg += ws[2] * lpsi[idx - 1];
-                        }
-                        if x + 1 < lw {
-                            avg += ws[3] * lpsi[idx + 1];
-                        }
-                        lpsi[idx] = (lpsi[idx] + omega * (avg - lpsi[idx])).clamp(0.0, 1.0);
-                    }
+                    let first = (color + y) & 1;
+                    let count = (lw - first).div_ceil(2);
+                    let i = packed(first, y);
+                    let west = i + first - 1;
+                    let neighbors =
+                        [i - pitch, i + pitch, west, west + 1].map(|j| &source[j..j + count]);
+                    let coefficients = planes.each_ref().map(|p| &p[i..i + count]);
+                    crate::simd::sor(&mut out[i..i + count], neighbors, coefficients);
                 }
+            }
+        }
+        for y in 0..lh {
+            for x in 0..lw {
+                lpsi[y * lw + x] = colors[(x + y) & 1][packed(x, y)];
             }
         }
 

@@ -51,7 +51,7 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Solve finite-depth Airy dispersion `k * tanh(k * h) = k0` with five Newton iterations.
+/// Solve finite-depth Airy dispersion `k * tanh(k * h) = k0` with up to five Newton iterations.
 /// Returns `(k, gain)` where `gain = sqrt(c_g0 / c_g)`.
 #[inline]
 pub fn airy_fixed_frequency(h: f32, k0: f32) -> (f32, f32) {
@@ -60,12 +60,16 @@ pub fn airy_fixed_frequency(h: f32, k0: f32) -> (f32, f32) {
     }
     let mut k = libm::sqrtf(k0 * k0 + k0 / h);
     for _ in 0..5 {
+        let old = k;
         let kh = k * h;
         let t = libm::tanhf(kh);
         let denom = (t + kh * (1.0 - t * t)).max(1e-4);
         k -= (k * t - k0) / denom;
         if k < k0 {
             k = k0;
+        }
+        if k == old {
+            break;
         }
     }
     let kh = k * h;
@@ -84,6 +88,8 @@ pub fn bake_eikonal_shoal(
     if !water_level_m.is_finite()
         || !cfg.wavelength_m.is_finite()
         || cfg.wavelength_m <= 0.0
+        || !cfg.tolerance_m.is_finite()
+        || cfg.tolerance_m < 0.0
         || cfg.max_sweeps == 0
     {
         return Err(HydroError::InvalidParameter(

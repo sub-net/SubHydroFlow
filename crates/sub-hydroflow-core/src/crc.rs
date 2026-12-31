@@ -25,6 +25,21 @@ const CRC32C_TABLE: [u32; 256] = build_table();
 /// Compute incremental Castagnoli CRC32C over `bytes`, starting from `crc_init` (pass `0` initially).
 #[inline]
 pub fn crc32c_update(crc_init: u32, bytes: &[u8]) -> u32 {
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    if available!("sse4.2") {
+        // SAFETY: checked SSE4.2 and optional PCLMULQDQ. Each kernel reads
+        // full chunks of the shared input by value and has no pointer stores.
+        unsafe {
+            if bytes.len() >= 768 && available!("pclmulqdq") {
+                return parallel_crc(crc_init, bytes);
+            }
+            return hardware_crc(crc_init, bytes);
+        }
+    }
+    scalar_crc(crc_init, bytes)
+}
+
+fn scalar_crc(crc_init: u32, bytes: &[u8]) -> u32 {
     let mut crc = !crc_init;
     for &b in bytes {
         let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
@@ -37,4 +52,72 @@ pub fn crc32c_update(crc_init: u32, bytes: &[u8]) -> u32 {
 #[inline]
 pub fn crc32c(bytes: &[u8]) -> u32 {
     crc32c_update(0, bytes)
+}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+use core::arch::x86_64::*;
+
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "sse4.2")]
+fn hardware_crc(init: u32, bytes: &[u8]) -> u32 {
+    let mut crc = u64::from(!init);
+    let (words, tail) = bytes.as_chunks::<8>();
+    for &word in words {
+        crc = _mm_crc32_u64(crc, u64::from_le_bytes(word));
+    }
+    let mut crc = crc as u32;
+    for &b in tail {
+        crc = _mm_crc32_u8(crc, b);
+    }
+    !crc
+}
+
+// The final CRC instruction reduces the 64-bit product and shifts by eight
+// bytes. Precompute the remaining zero-byte shifts of the reflected unit.
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+const fn shift_factor(distance: usize) -> i64 {
+    let mut v = 1u32;
+    let mut i = 8;
+    while i < distance {
+        v = (v >> 8) ^ CRC32C_TABLE[(v & 255) as usize];
+        i += 1;
+    }
+    v as i64
+}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "sse4.2,pclmulqdq")]
+fn parallel_crc(init: u32, bytes: &[u8]) -> u32 {
+    const A: i64 = shift_factor(512);
+    const B: i64 = shift_factor(256);
+    let mut a = u64::from(!init);
+    let (groups, tail) = bytes.as_chunks::<768>();
+    for group in groups {
+        let (words, _) = group.as_chunks::<8>();
+        let (mut b, mut c) = (0, 0);
+        for i in 0..32 {
+            a = _mm_crc32_u64(a, u64::from_le_bytes(words[i]));
+            b = _mm_crc32_u64(b, u64::from_le_bytes(words[i + 32]));
+            c = _mm_crc32_u64(c, u64::from_le_bytes(words[i + 64]));
+        }
+        let x = _mm_clmulepi64_si128::<0>(_mm_cvtsi64_si128(a as i64), _mm_cvtsi64_si128(A));
+        let y = _mm_clmulepi64_si128::<0>(_mm_cvtsi64_si128(b as i64), _mm_cvtsi64_si128(B));
+        a = c ^ _mm_crc32_u64(0, _mm_cvtsi128_si64(_mm_xor_si128(x, y)) as u64);
+    }
+    hardware_crc(!(a as u32), tail)
+}
+
+#[test]
+fn simd_parity_crc_unaligned_and_incremental() {
+    let data: alloc::vec::Vec<_> = (0..10000).map(|i| ((i * 71) ^ (i >> 3)) as u8).collect();
+    assert_eq!(crc32c(b"123456789"), 0xe3069283);
+    for n in (0..35).chain([255, 767, 768, 769, 1536, 2051, 9993]) {
+        let s = &data[3..3 + n];
+        let reference = scalar_crc(123, s);
+        assert_eq!(reference, crc32c_update(123, s), "length {n}");
+        assert_eq!(
+            reference,
+            crc32c_update(crc32c_update(123, &s[..n / 2]), &s[n / 2..])
+        );
+    }
 }

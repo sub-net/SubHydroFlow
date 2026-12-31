@@ -14,6 +14,39 @@
 - **Portable GPU backend (`sub-hydroflow-wgpu`)** validated under `naga::valid::Capabilities::empty()`.
 - **C99 FFI (`libsub_hydroflow.so.0`)**, **`wasm-bindgen` bindings**, and **`sub-hydroflow` CLI**.
 
+## Execution and limits
+
+Rust 1.89 or newer is required for stable AVX-512 intrinsics. The CLI enables
+`std`, `simd` and Rayon by default. On x86-64 we dispatch row kernels to
+AVX-512F, AVX2, SSE4.1 or SSE2. Eight-face HLL batches use AVX-512F.
+CRC32C uses SSE4.2 and folds long inputs with PCLMULQDQ. Bare-metal builds
+select features at compile time. AArch64 NEON and wasm32 SIMD128 accelerate
+the same row operations. Disable `simd` for the unsafe-free scalar core.
+
+In-memory grid operations accept up to 4,194,304 cells. SHF1 retains its
+independent 268,435,456-cell and 2 GiB payload limits. Raw layers contain
+one complete raster per frame. The decoded payload borrows the input.
+Tiled Priority-Flood merges catchments through minimum saddle heights.
+A positive epsilon requires the serial height queue because the rise
+depends on the path length.
+
+For WebGPU, await `GpuContext::compute_horizon_svf_grid_async` or
+`GpuContext::swe_step`. The latter advances one uniform-grid CFL step
+with constant rain and infiltration. The CPU solver handles adaptive
+timesteps, subgrid areas and Green-Ampt infiltration.
+
+## Verification and timing
+
+Run `sub-hydroflow bench --json --original` for the five original workloads.
+Omit `--original` to include a moving wet front, nodata, tiled 512 and 1024
+grids, CRC32C and half-float packing. The original SWE case starts at rest.
+Use the wet-front case to measure changing interface fluxes.
+
+Parity tests require identical CRCs, filled elevation bits and row results.
+HLL faces allow 1e-13 times the greater of one and the absolute reference
+value. GPU tests compare f32 SVF within 2e-6 and single-step depth and
+discharge within 2e-5 using an available software adapter.
+
 ## License
 
 Source-available under the **MIT + No Capture License (`MITNC-1.1`, `SPDX-License-Identifier: LicenseRef-MITNC-1.1`)**. See [`LICENSE`](LICENSE).
