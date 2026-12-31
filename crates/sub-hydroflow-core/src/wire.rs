@@ -180,18 +180,30 @@ pub fn pack_u32_le(values: &[u32]) -> Vec<u8> {
 }
 
 fn validate_layer(
+    kind: LayerKind,
     encoding: LayerEncoding,
     bytes: &[u8],
     width: u32,
     height: u32,
     frames: u32,
 ) -> Result<(), HydroError> {
+    let raw = match kind {
+        LayerKind::D8Dir | LayerKind::DivideMask => LayerEncoding::RawU8,
+        LayerKind::RiverRgba16f | LayerKind::EikonalRgba16f => LayerEncoding::RawRgba16f,
+        _ => LayerEncoding::RawF32,
+    };
+    if encoding != raw && encoding != LayerEncoding::Sgp1Embedded {
+        return Err(HydroError::InvalidEncoding(encoding as u32));
+    }
     let stride = match encoding {
         LayerEncoding::RawF32 => 4,
         LayerEncoding::RawRgba16f => 8,
         LayerEncoding::RawU8 => 1,
         LayerEncoding::Sgp1Embedded => {
             let meta = crate::parse_sgp1_grid_meta(bytes)?;
+            if meta.origin_bottom_left {
+                return Err(HydroError::UnsupportedOrientation);
+            }
             if bytes.len() <= 64
                 || (meta.width, meta.height, meta.frame_count) != (width, height, frames)
             {
@@ -247,6 +259,7 @@ pub fn encode_shf1(header: &ShfHeader, layers: &[LayerSlice<'_>]) -> Result<Vec<
     let mut entries = Vec::with_capacity(layers.len());
     for layer in layers {
         validate_layer(
+            layer.kind,
             layer.encoding,
             layer.bytes,
             header.width,
@@ -313,9 +326,9 @@ pub fn encode_shf1(header: &ShfHeader, layers: &[LayerSlice<'_>]) -> Result<Vec<
     Ok(buf)
 }
 
-/// Decode and fully verify an `SHF1` container (magic, version, bounds, alignment, header & payload CRC32C).
-pub fn decode_shf1(bytes: &[u8]) -> Result<ShfContainer<'_>, HydroError> {
-    if bytes.len() < SHF1_HEADER_BYTES + 4 {
+/// Validate the fixed header before reading the variable-length body.
+pub fn parse_shf1_header(bytes: &[u8]) -> Result<ShfHeader, HydroError> {
+    if bytes.len() < SHF1_HEADER_BYTES {
         return Err(HydroError::TruncatedInput);
     }
     if bytes[0..4] != SHF1_MAGIC {
@@ -383,16 +396,54 @@ pub fn decode_shf1(bytes: &[u8]) -> Result<ShfContainer<'_>, HydroError> {
         return Err(HydroError::AllocationLimit);
     }
 
-    let dir_len = (layer_count as usize)
-        .checked_mul(SHF1_LAYER_ENTRY_BYTES)
-        .ok_or(HydroError::AllocationLimit)?;
-    let trailer_pos = SHF1_HEADER_BYTES
-        .checked_add(dir_len)
-        .and_then(|v| v.checked_add(usize::try_from(payload_len).ok()?))
-        .ok_or(HydroError::AllocationLimit)?;
-    let expected_total = trailer_pos
-        .checked_add(4)
-        .ok_or(HydroError::AllocationLimit)?;
+    Ok(ShfHeader {
+        flags,
+        boundary_mode,
+        width,
+        height,
+        layer_count,
+        frame_count,
+        origin_x_m,
+        origin_y_m,
+        cell_size_x_m,
+        cell_size_y_m,
+        nodata_bits,
+        payload_len,
+    })
+}
+
+impl ShfHeader {
+    /// Total encoded length including the directory and both CRCs.
+    pub fn encoded_len(&self) -> Result<usize, HydroError> {
+        let layer_count = self.layer_count;
+        let payload_len = self.payload_len;
+        let dir_len = (layer_count as usize)
+            .checked_mul(SHF1_LAYER_ENTRY_BYTES)
+            .ok_or(HydroError::AllocationLimit)?;
+        let trailer_pos = SHF1_HEADER_BYTES
+            .checked_add(dir_len)
+            .and_then(|v| v.checked_add(usize::try_from(payload_len).ok()?))
+            .ok_or(HydroError::AllocationLimit)?;
+        trailer_pos
+            .checked_add(4)
+            .ok_or(HydroError::AllocationLimit)
+    }
+}
+
+/// Fully verify and borrow an SHF1 container.
+pub fn decode_shf1(bytes: &[u8]) -> Result<ShfContainer<'_>, HydroError> {
+    let header = parse_shf1_header(bytes)?;
+    let ShfHeader {
+        width,
+        height,
+        layer_count,
+        frame_count,
+        payload_len,
+        ..
+    } = header;
+    let expected_total = header.encoded_len()?;
+    let trailer_pos = expected_total - 4;
+    let dir_len = layer_count as usize * SHF1_LAYER_ENTRY_BYTES;
     if bytes.len() < expected_total {
         return Err(HydroError::TruncatedInput);
     }
@@ -427,6 +478,7 @@ pub fn decode_shf1(bytes: &[u8]) -> Result<ShfContainer<'_>, HydroError> {
             return Err(HydroError::InvalidParameter("overlapping SHF1 layers"));
         }
         validate_layer(
+            kind,
             encoding,
             &payload[off as usize..end as usize],
             width,
@@ -442,20 +494,7 @@ pub fn decode_shf1(bytes: &[u8]) -> Result<ShfContainer<'_>, HydroError> {
     }
 
     Ok(ShfContainer {
-        header: ShfHeader {
-            flags,
-            boundary_mode,
-            width,
-            height,
-            layer_count,
-            frame_count,
-            origin_x_m,
-            origin_y_m,
-            cell_size_x_m,
-            cell_size_y_m,
-            nodata_bits,
-            payload_len,
-        },
+        header,
         entries,
         payload,
     })

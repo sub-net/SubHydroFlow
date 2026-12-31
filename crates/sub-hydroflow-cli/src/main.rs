@@ -41,28 +41,37 @@ fn check_size(w: u32, h: u32) {
     }
 }
 
-fn read_bounded(mut reader: impl Read, limit: u64) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
+fn read_bounded(mut reader: impl Read, file_len: Option<u64>) -> io::Result<Vec<u8>> {
+    let mut fixed = [0; SHF1_HEADER_BYTES];
+    reader.read_exact(&mut fixed)?;
+    let total = wire::parse_shf1_header(&fixed)
+        .and_then(|header| header.encoded_len())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    if total as u64 > MAX_SHF1_BYTES || file_len.is_some_and(|len| len != total as u64) {
+        return Err(io::Error::other("invalid SHF1 file length"));
+    }
+    let mut bytes = fixed.to_vec();
     let mut chunk = [0; 65536];
-    loop {
-        let n = reader.read(&mut chunk)?;
-        if n == 0 {
-            return Ok(bytes);
-        }
-        if bytes.len() as u64 + n as u64 > limit {
-            return Err(io::Error::other("SHF1 too large"));
-        }
+    while bytes.len() < total {
+        let n = chunk.len().min(total - bytes.len());
+        reader.read_exact(&mut chunk[..n])?;
         bytes.try_reserve_exact(n).map_err(io::Error::other)?;
         bytes.extend_from_slice(&chunk[..n]);
     }
+    if reader.read(&mut chunk[..1])? != 0 {
+        return Err(io::Error::other("trailing SHF1 bytes"));
+    }
+    Ok(bytes)
 }
 
 fn read_shf(path: &PathBuf) -> io::Result<Vec<u8>> {
     let file = fs::File::open(path)?;
-    if file.metadata()?.len() > MAX_SHF1_BYTES {
+    let meta = file.metadata()?;
+    let len = meta.is_file().then_some(meta.len());
+    if len.is_some_and(|n| n > MAX_SHF1_BYTES) {
         return Err(io::Error::other("SHF1 too large"));
     }
-    read_bounded(file, MAX_SHF1_BYTES)
+    read_bounded(file, len)
 }
 
 fn write_out(path: &Option<PathBuf>, bytes: &[u8]) {
@@ -388,6 +397,9 @@ fn cmd_river(args: &[String]) {
         i += 1;
     }
     check_size(width, height);
+    if width < 4 || height < 4 {
+        usage();
+    }
     let bed = alpine_streambed_dem(width, height, 1.0);
     let res = solve_river_flow(&bed.as_view(), &RiverConfig::default()).unwrap();
     let hdr = ShfHeader {
@@ -620,6 +632,30 @@ fn main() {
 
 #[test]
 fn reject_oversized_stream_even_if_metadata_is_unavailable() {
-    assert!(read_bounded(&[0; 9][..], 8).is_err());
-    assert_eq!(read_bounded(&[0; 8][..], 8).unwrap().len(), 8);
+    let mut bytes = encode_shf1(
+        &ShfHeader {
+            flags: 0,
+            boundary_mode: BoundaryMode::OpenOutflow,
+            width: 1,
+            height: 1,
+            layer_count: 1,
+            frame_count: 1,
+            origin_x_m: 0.0,
+            origin_y_m: 0.0,
+            cell_size_x_m: 1.0,
+            cell_size_y_m: 1.0,
+            nodata_bits: 0,
+            payload_len: 0,
+        },
+        &[LayerSlice {
+            kind: LayerKind::FilledDem,
+            encoding: LayerEncoding::RawF32,
+            bytes: &[0; 4],
+        }],
+    )
+    .unwrap();
+    assert_eq!(read_bounded(&bytes[..], None).unwrap(), bytes);
+    assert!(read_bounded(&bytes[..], Some(MAX_SHF1_BYTES + 1)).is_err());
+    bytes.push(0);
+    assert!(read_bounded(&bytes[..], None).is_err());
 }
