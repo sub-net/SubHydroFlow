@@ -9,109 +9,92 @@ struct SweParams {
 @group(0) @binding(0) var<uniform> params: SweParams;
 @group(0) @binding(1) var<storage, read> bed_z: array<f32>;
 @group(0) @binding(2) var<storage, read> state_in: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read> pred_x: array<vec4<f32>>;
-@group(0) @binding(4) var<storage, read_write> state_out: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> faces: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> limit: array<f32>;
+@group(0) @binding(5) var<storage, read_write> state_out: array<vec4<f32>>;
 
-fn hll_flux(hl: f32, ul: f32, zl: f32, hr: f32, ur: f32, zr: f32, g: f32, h_dry: f32) -> vec4<f32> {
-    let zs = max(zl, zr);
-    let hls = max(hl + zl - zs, 0.0);
-    let hrs = max(hr + zr - zs, 0.0);
-    let pl = 0.5 * g * (hls * hls - hl * hl);
-    let pr = 0.5 * g * (hrs * hrs - hr * hr);
-    if (hls <= h_dry && hrs <= h_dry) {
-        return vec4<f32>(0.0, 0.0, pl, pr);
-    }
-    let cl = sqrt(g * hls);
-    let cr = sqrt(g * hrs);
-    let sl = min(ul - cl, ur - cr);
-    let sr = max(ul + cl, ur + cr);
-    let fl0 = hls * ul;
-    let fl1 = hls * ul * ul + 0.5 * g * hls * hls;
-    let fr0 = hrs * ur;
-    let fr1 = hrs * ur * ur + 0.5 * g * hrs * hrs;
-    if (sl >= 0.0) {
-        return vec4<f32>(fl0, fl1, pl, pr);
-    }
-    if (sr <= 0.0) {
-        return vec4<f32>(fr0, fr1, pl, pr);
-    }
-    let inv = 1.0 / (sr - sl);
-    let fh = (sr * fl0 - sl * fr0 + sl * sr * (hrs - hls)) * inv;
-    let fq = (sr * fl1 - sl * fr1 + sl * sr * (hrs * ur - hls * ul)) * inv;
-    return vec4<f32>(fh, fq, pl, pr);
+struct Flux { f:vec3<f32>, correction:vec2<f32> }
+
+fn valid(i:u32)->bool {
+    let b=bitcast<u32>(bed_z[i]);
+    return b!=params.dims.w && (b&0x7f800000u)!=0x7f800000u;
 }
 
-@compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let w = params.dims.x;
-    let h = params.dims.y;
-    if (gid.x >= w || gid.y >= h) {
-        return;
-    }
-    let idx = gid.y * w + gid.x;
-    let dx = params.consts.x;
-    let dy = params.consts.y;
-    let dt = params.consts.z;
-    let g = params.consts.w;
-    let h_dry = params.extra.x;
-    let closed = params.dims.z == 1u;
+fn hll(a:vec4<f32>, b:vec4<f32>)->Flux {
+    let g=params.consts.w;
+    let dry=params.extra.x;
+    let h=max(vec2<f32>(a.x+a.w,b.x+b.w)-max(a.w,b.w),vec2<f32>(0.0));
+    let p=0.5*g*(h*h-vec2<f32>(a.x*a.x,b.x*b.x));
+    if (all(h<=vec2<f32>(dry))) {return Flux(vec3<f32>(0.0),p);}
+    let c=sqrt(g*h);
+    var sl=min(a.y-c.x,b.y-c.y);
+    var sr=max(a.y+c.x,b.y+c.y);
+    if (h.x<=dry) {sl=b.y-2.0*c.y; sr=b.y+c.y;}
+    else if (h.y<=dry) {sl=a.y-c.x; sr=a.y+2.0*c.x;}
+    let l=h.x*vec3<f32>(1.0,a.yz);
+    let r=h.y*vec3<f32>(1.0,b.yz);
+    let fl=l*a.y+vec3<f32>(0.0,0.5*g*h.x*h.x,0.0);
+    let fr=r*b.y+vec3<f32>(0.0,0.5*g*h.y*h.y,0.0);
+    if (sl>=0.0) {return Flux(fl,p);}
+    if (sr<=0.0) {return Flux(fr,p);}
+    return Flux((sr*fl-sl*fr+sl*sr*(r-l))/(sr-sl),p);
+}
 
-    let st = state_in[idx];
-    let zc = bed_z[idx];
-    let px = pred_x[idx];
-    var dh = 0.0;
-    var dqx = 0.0;
-    var dqy = 0.0;
+// Evaluate each shared face in canonical west-to-east or north-to-south order.
+// Return outward flux and the pressure correction for this cell.
+fn neighbor(i:u32, d:u32)->u32 {
+    let w=params.dims.x;
+    var j=i;
+    if (d==0u && i%w>0u) {j=i-1u;}
+    if (d==1u && i%w+1u<w) {j=i+1u;}
+    if (d==2u && i>=w) {j=i-w;}
+    if (d==3u && i+w<w*params.dims.y) {j=i+w;}
+    return select(i,j,valid(j));
+}
+fn outward(i:u32,d:u32,j:u32)->vec4<f32> {
+    let positive=(d&1u)!=0u;
+    let sign=select(-1.0,1.0,positive);
+    var a=faces[4u*i+d];
+    var b=faces[4u*j+(d^1u)];
+    if (i==j) {
+        if (a.x<=params.extra.x) {return vec4<f32>(0.0);}
+        if (params.dims.z==1u) { b=a; b.y=-a.y; }
+        else { a.y=sign*max(sign*a.y,0.0); b=a; }
+    }
+    let flux=hll(select(b,a,positive),select(a,b,positive));
+    let scale=sign*params.consts.z/select(params.consts.x,params.consts.y,d>=2u);
+    return scale*vec4<f32>(flux.f,select(flux.correction.y,flux.correction.x,positive));
+}
 
-    if (gid.x + 1u < w) {
-        let p_r = pred_x[idx + 1u];
-        let f = hll_flux(px.y, px.w, zc, p_r.x, p_r.z, bed_z[idx + 1u], g, h_dry);
-        dh -= (dt / dx) * f.x;
-        dqx -= (dt / dx) * (f.y - f.z);
-    } else if (closed) {
-        let f = hll_flux(px.y, px.w, zc, px.y, -px.w, zc, g, h_dry);
-        dh -= (dt / dx) * f.x;
-        dqx -= (dt / dx) * (f.y - f.z);
-    }
-    if (gid.x > 0u) {
-        let p_l = pred_x[idx - 1u];
-        let f = hll_flux(p_l.y, p_l.w, bed_z[idx - 1u], px.x, px.z, zc, g, h_dry);
-        dh += (dt / dx) * f.x;
-        dqx += (dt / dx) * (f.y - f.w);
-    } else if (closed) {
-        let f = hll_flux(px.x, -px.z, zc, px.x, px.z, zc, g, h_dry);
-        dh += (dt / dx) * f.x;
-        dqx += (dt / dx) * (f.y - f.w);
-    }
+@compute @workgroup_size(8,8)
+fn limiter(@builtin(global_invocation_id) id:vec3<u32>) {
+    if (any(id.xy>=params.dims.xy)) {return;}
+    let i=id.y*params.dims.x+id.x;
+    if (!valid(i)) {return;}
+    var total=0.0;
+    for (var d=0u;d<4u;d++) { total+=max(outward(i,d,neighbor(i,d)).x,0.0); }
+    limit[i]=1.0;
+    if (total>state_in[i].x) {limit[i]=state_in[i].x/total;}
+}
 
-    // Symmetric Y-face HLL update using state_in velocities directly for low binding count.
-    var vc = 0.0;
-    if (st.x > h_dry) {
-        vc = clamp(st.z / st.x, -25.0, 25.0);
+@compute @workgroup_size(8,8)
+fn main(@builtin(global_invocation_id) id:vec3<u32>) {
+    if (any(id.xy>=params.dims.xy)) {return;}
+    let i=id.y*params.dims.x+id.x;
+    let st=state_in[i];
+    if (!valid(i)) {state_out[i]=st;return;}
+    var next=st.xyz;
+    for (var d=0u;d<4u;d++) {
+        let j=neighbor(i,d);
+        let f=outward(i,d,j);
+        let q=f.xyz*limit[select(i,j,f.x<0.0)];
+        let delta=vec3<f32>(q.x,q.y-f.w,q.z);
+        next-=select(delta,delta.xzy,d>=2u);
     }
-    if (gid.y + 1u < h) {
-        let ss = state_in[idx + w];
-        var vs = 0.0;
-        if (ss.x > h_dry) { vs = clamp(ss.z / ss.x, -25.0, 25.0); }
-        let f = hll_flux(st.x, vc, zc, ss.x, vs, bed_z[idx + w], g, h_dry);
-        dh -= (dt / dy) * f.x;
-        dqy -= (dt / dy) * (f.y - f.z);
-    }
-    if (gid.y > 0u) {
-        let sn = state_in[idx - w];
-        var vn = 0.0;
-        if (sn.x > h_dry) { vn = clamp(sn.z / sn.x, -25.0, 25.0); }
-        let f = hll_flux(sn.x, vn, bed_z[idx - w], st.x, vc, zc, g, h_dry);
-        dh += (dt / dy) * f.x;
-        dqy += (dt / dy) * (f.y - f.w);
-    }
-
-    let h_next = max(st.x + dh, 0.0);
-    var qx_next = st.y + dqx;
-    var qy_next = st.z + dqy;
-    if (h_next <= h_dry) {
-        qx_next = 0.0;
-        qy_next = 0.0;
-    }
-    state_out[idx] = vec4<f32>(h_next, qx_next, qy_next, st.w);
+    let a=faces[4u*i]; let b=faces[4u*i+1u];
+    let c=faces[4u*i+2u]; let e=faces[4u*i+3u];
+    let coeff=0.5*params.consts.w*params.consts.z;
+    next.y-=coeff*(b.x+a.x)*(b.w-a.w)/params.consts.x;
+    next.z-=coeff*(e.x+c.x)*(e.w-c.w)/params.consts.y;
+    state_out[i]=vec4<f32>(max(next.x,0.0),next.yz,st.w);
 }

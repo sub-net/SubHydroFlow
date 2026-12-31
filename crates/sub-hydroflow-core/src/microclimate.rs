@@ -152,6 +152,25 @@ pub fn beam_from_total_factor(total_factor: f64, svf: f64, latitude_deg: f64) ->
     ((total_factor - q * svf) / (1.0 - q)).clamp(0.0, 2.5)
 }
 
+/// Shared CPU/WGSL offsets (east, south) and inverse centre distances.
+pub fn horizon_rays(dx: f64, dy: f64, max_horizon_m: f64) -> Vec<Vec<(isize, isize, f32)>> {
+    if ![dx, dy, max_horizon_m]
+        .iter()
+        .all(|v| v.is_finite() && *v > 0.0)
+    {
+        return Vec::new();
+    }
+    (0..NUM_AZIMUTHS)
+        .map(|k| {
+            build_ray_steps(
+                (k as f64) * (2.0 * PI / NUM_AZIMUTHS as f64),
+                dx,
+                dy,
+                max_horizon_m,
+            )
+        })
+        .collect()
+}
 fn build_ray_steps(
     az_rad: f64,
     cell_x: f64,
@@ -167,6 +186,11 @@ fn build_ray_steps(
         let cr = r.min(max_horizon_m);
         let dcol = libm::round(cr * dir_col / cell_x) as isize;
         let drow = libm::round(cr * dir_row / cell_y) as isize;
+        if dcol.unsigned_abs() >= crate::MAX_SOLVER_CELLS
+            || drow.unsigned_abs() >= crate::MAX_SOLVER_CELLS
+        {
+            break;
+        }
         if (dcol != 0 || drow != 0)
             && steps
                 .last()
@@ -202,8 +226,8 @@ fn box_mean_deficit(
     let h = dem.height as usize;
     let r0 = row.saturating_sub(radius_r);
     let c0 = col.saturating_sub(radius_c);
-    let r1 = (row + radius_r + 1).min(h);
-    let c1 = (col + radius_c + 1).min(w);
+    let r1 = (row + radius_r.min(h) + 1).min(h);
+    let c1 = (col + radius_c.min(w) + 1).min(w);
     let sw = w + 1;
     let s = sat_sum[r1 * sw + c1] - sat_sum[r0 * sw + c1] - sat_sum[r1 * sw + c0]
         + sat_sum[r0 * sw + c0];
@@ -242,17 +266,7 @@ pub fn analyze_microclimate(
     let dy = f64::from(dem.cell_size_y_m);
 
     let catalog = build_solar_catalog(cfg.latitude_deg);
-    let ray_table: Vec<Vec<(isize, isize, f32)>> = (0..NUM_AZIMUTHS)
-        .map(|k| {
-            build_ray_steps(
-                (k as f64) * (2.0 * PI / NUM_AZIMUTHS as f64),
-                dx,
-                dy,
-                cfg.max_horizon_m,
-            )
-        })
-        .collect();
-
+    let ray_table = horizon_rays(dx, dy, cfg.max_horizon_m);
     let dep_depth = if cfg.use_depression_depth {
         let dr = analyze_drainage(
             dem,
