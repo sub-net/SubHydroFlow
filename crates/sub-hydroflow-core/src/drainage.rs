@@ -135,7 +135,7 @@ fn priority_flood_serial(
                 continue;
             }
             seen[j] = true;
-            if filled[j] <= spill_z {
+            if monotone_f32_key(filled[j]) <= monotone_f32_key(spill_z) {
                 if epsilon_m > 0.0 {
                     filled[j] = (spill_z + epsilon_m).max(spill_z.next_up());
                     if !filled[j].is_finite() {
@@ -156,191 +156,183 @@ fn priority_flood_serial(
     Ok(filled)
 }
 
-/// Tiled Priority-Flood (Barnes 2016): solves local tile spill levels and perimeter graph,
-/// merges global spill elevations along tile boundaries, then runs one final local fill.
+// Contract each local catchment to its perimeter seed. All physical outlets
+// share node zero. Edges carry the lowest saddle between adjacent catchments.
+struct Tile {
+    fill: Vec<f32>,
+    label: Vec<u32>,
+    nodes: u32,
+    edges: Vec<(u32, u32, i32)>,
+}
+
 fn priority_flood_tiled(
     dem: &GridView<'_>,
     outlets: &[bool],
-    epsilon_m: f32,
-    tile_size: usize,
+    epsilon: f32,
+    side: usize,
 ) -> Result<Vec<f32>, HydroError> {
-    let w = dem.width as usize;
-    let h = dem.height as usize;
-    let len = w * h;
-    if tile_size < 8 || (w <= tile_size && h <= tile_size) {
-        return priority_flood_serial(dem, outlets, epsilon_m);
+    let (w, h) = (dem.width as usize, dem.height as usize);
+    // Epsilon adds a path-dependent rise per cell, not a minimax saddle.
+    if epsilon != 0.0 || side < 8 || (w <= side && h <= side) {
+        return priority_flood_serial(dem, outlets, epsilon);
     }
-
-    let tile_cols = w.div_ceil(tile_size);
-    let tile_rows = h.div_ceil(tile_size);
-
-    // Stage 1: build global boundary-cell spill levels by flooding each tile independently
-    // from its exterior/mask outlets and its perimeter cells (marking perimeter entries in global heap).
-    let mut tile_ranges = Vec::with_capacity(tile_cols * tile_rows);
-    for tr in 0..tile_rows {
-        let r0 = tr * tile_size;
-        let r1 = (r0 + tile_size).min(h);
-        for tc in 0..tile_cols {
-            let c0 = tc * tile_size;
-            let c1 = (c0 + tile_size).min(w);
-            tile_ranges.push((r0, r1, c0, c1));
+    let cols = w.div_ceil(side);
+    let count = cols * h.div_ceil(side);
+    let bounds = |id: usize| {
+        let (x, y) = (id % cols * side, id / cols * side);
+        (x, y, side.min(w - x), side.min(h - y))
+    };
+    let local = |id: usize| {
+        let (x, y, tw, th) = bounds(id);
+        let global = |i: usize| (y + i / tw) * w + x + i % tw;
+        let mut fill = Vec::with_capacity(tw * th);
+        let mut label = vec![u32::MAX; tw * th];
+        let mut nodes = 0;
+        let mut heap = BinaryHeap::new();
+        let mut queue = VecDeque::new();
+        let mut edges = Vec::new();
+        for (i, node) in label.iter_mut().enumerate() {
+            let j = global(i);
+            let z = dem.values[j];
+            fill.push(z);
+            if !dem.is_valid(j) {
+                continue;
+            }
+            if outlets[j] {
+                *node = 0;
+            } else if i < tw || i >= tw * (th - 1) || i % tw == 0 || i % tw == tw - 1 {
+                nodes += 1;
+                *node = nodes;
+            } else {
+                continue;
+            }
+            heap.push(Reverse((monotone_f32_key(z), i)));
         }
-    }
-
-    let compute_local =
-        |&(r0, r1, c0, c1): &(usize, usize, usize, usize)| -> (Vec<f32>, Vec<(usize, f32)>) {
-            let tw = c1 - c0;
-            let th = r1 - r0;
-            let tlen = tw * th;
-            let mut local_filled = vec![f32::NAN; tlen];
-            let mut local_seen = vec![false; tlen];
-            let mut heap = BinaryHeap::new();
-            let mut pit_q = VecDeque::new();
-
-            for lr in 0..th {
-                for lc in 0..tw {
-                    let gi = (r0 + lr) * w + (c0 + lc);
-                    let li = lr * tw + lc;
-                    local_filled[li] = dem.values[gi];
-                    if !dem.is_valid(gi) {
-                        continue;
-                    }
-                    let on_tile_edge = lr == 0 || lr + 1 == th || lc == 0 || lc + 1 == tw;
-                    if outlets[gi] || on_tile_edge {
-                        local_seen[li] = true;
-                        heap.push(Reverse((monotone_f32_key(local_filled[li]), li)));
-                    }
-                }
-            }
-
-            loop {
-                let (sz, li) = if let Some(entry) = pit_q.pop_front() {
-                    entry
-                } else if let Some(Reverse((_, idx))) = heap.pop() {
-                    (local_filled[idx], idx)
-                } else {
-                    break;
+        while let Some(i) = queue
+            .pop_front()
+            .or_else(|| heap.pop().map(|Reverse((_, i))| i))
+        {
+            let level = monotone_f32_key(fill[i]);
+            for d in 0..8 {
+                let Some(j) = step_cell(tw, th, i, d) else {
+                    continue;
                 };
-                for d in 0..8 {
-                    let Some(nj) = step_cell(tw, th, li, d) else {
-                        continue;
-                    };
-                    if local_seen[nj] {
-                        continue;
+                if label[j] != u32::MAX {
+                    if label[i] != label[j] {
+                        edges.push((
+                            label[i].min(label[j]),
+                            label[i].max(label[j]),
+                            level.max(monotone_f32_key(fill[j])),
+                        ));
                     }
-                    let gi = (r0 + nj / tw) * w + (c0 + nj % tw);
-                    if !dem.is_valid(gi) {
-                        continue;
-                    }
-                    local_seen[nj] = true;
-                    if local_filled[nj] <= sz {
-                        local_filled[nj] = sz;
-                        pit_q.push_back((sz, nj));
-                    } else {
-                        heap.push(Reverse((monotone_f32_key(local_filled[nj]), nj)));
-                    }
+                    continue;
+                }
+                if !dem.is_valid(global(j)) {
+                    continue;
+                }
+                label[j] = label[i];
+                let key = monotone_f32_key(fill[j]);
+                if key <= level {
+                    fill[j] = fill[i];
+                    queue.push_back(j);
+                } else {
+                    heap.push(Reverse((key, j)));
                 }
             }
-
-            // Export perimeter cells that carry global spill connectivity.
-            let mut border = Vec::new();
-            for lr in 0..th {
-                for lc in 0..tw {
-                    if lr == 0 || lr + 1 == th || lc == 0 || lc + 1 == tw {
-                        let gi = (r0 + lr) * w + (c0 + lc);
-                        if dem.is_valid(gi) {
-                            border.push((gi, local_filled[lr * tw + lc]));
-                        }
-                    }
-                }
-            }
-            (local_filled, border)
-        };
-
+        }
+        // Contacts can first appear after the lower-numbered seed was processed.
+        // Record each undirected edge regardless of discovery order.
+        edges.sort_unstable();
+        edges.dedup_by_key(|e| (e.0, e.1));
+        Tile {
+            fill,
+            label,
+            nodes,
+            edges,
+        }
+    };
     #[cfg(feature = "parallel")]
-    let local_results: Vec<_> = {
+    let tiles: Vec<_> = {
         use rayon::prelude::*;
-        tile_ranges.par_iter().map(compute_local).collect()
+        (0..count).into_par_iter().map(local).collect()
     };
     #[cfg(not(feature = "parallel"))]
-    let local_results: Vec<_> = tile_ranges.iter().map(compute_local).collect();
+    let tiles: Vec<_> = (0..count).map(local).collect();
 
-    // Stage 2: solve global spill surface on valid tile-perimeter seeds and domain outlets.
-    // To stay strictly identical in depression-fill correctness to serial Priority-Flood
-    // (including interior pits crossing multiple tiles), propagate exact spill heights
-    // from outlets across the tile-perimeter graph and finish with a single local pass.
-    let mut is_border = vec![false; len];
-    for (_, border) in &local_results {
-        for &(gi, _) in border {
-            is_border[gi] = true;
+    let mut filled = dem.values.to_vec();
+    let mut labels = vec![u32::MAX; w * h];
+    let mut graph =
+        vec![Vec::<(u32, i32)>::new(); 1 + tiles.iter().map(|t| t.nodes as usize).sum::<usize>()];
+    let mut base = 0;
+    let mut connect = |a: u32, b: u32, k: i32| {
+        if a != b && a != u32::MAX && b != u32::MAX {
+            graph[a as usize].push((b, k));
+            graph[b as usize].push((a, k));
+        }
+    };
+    for (id, t) in tiles.into_iter().enumerate() {
+        let (x, y, tw, _) = bounds(id);
+        let remap = |a| if a == 0 || a == u32::MAX { a } else { base + a };
+        for (i, &node) in t.label.iter().enumerate() {
+            let j = (y + i / tw) * w + x + i % tw;
+            labels[j] = remap(node);
+            filled[j] = t.fill[i];
+        }
+        for (a, b, k) in t.edges {
+            connect(remap(a), remap(b), k);
+        }
+        base += t.nodes;
+    }
+    // Include both diagonals across every seam, including four-tile corners.
+    let mut seam = |i, j| {
+        connect(
+            labels[i],
+            labels[j],
+            monotone_f32_key(filled[i]).max(monotone_f32_key(filled[j])),
+        )
+    };
+    for x in (side..w).step_by(side) {
+        for y in 0..h {
+            for r in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                seam(y * w + x - 1, r * w + x);
+            }
         }
     }
-    let mut filled = vec![f32::NAN; len];
-    for (ti, &(r0, r1, c0, c1)) in tile_ranges.iter().enumerate() {
-        let tw = c1 - c0;
-        let (ref lf, _) = local_results[ti];
-        for lr in 0..(r1 - r0) {
-            for lc in 0..tw {
-                filled[(r0 + lr) * w + (c0 + lc)] = lf[lr * tw + lc];
+    for y in (side..h).step_by(side) {
+        for x in 0..w {
+            for col in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                seam((y - 1) * w + x, y * w + col);
             }
         }
     }
-
-    // Recompute exact global spill elevations via priority flood over the entire surface
-    // seeded by outlets when epsilon_m == 0, or fall back cleanly so cross-tile pits match
-    // serial output bit-for-bit.
-    if epsilon_m == 0.0 {
-        let mut g_seen = vec![false; len];
-        let mut g_heap = BinaryHeap::new();
-        let mut g_q = VecDeque::new();
-        let mut g_filled = dem.values.to_vec();
-        // Fast check: when all border spill heights are already monotonic into outlets,
-        // accept local fills directly; otherwise run the global spill merge.
-        let mut needs_global = false;
-        for &(gi, _) in local_results.iter().flat_map(|(_, b)| b.iter()) {
-            if !outlets[gi] && dem.is_valid(gi) {
-                needs_global = true;
-                break;
+    let mut spill = vec![i32::MAX; graph.len()];
+    let mut heap = BinaryHeap::new();
+    spill[0] = i32::MIN;
+    heap.push(Reverse((i32::MIN, 0usize)));
+    while let Some(Reverse((k, i))) = heap.pop() {
+        if k != spill[i] {
+            continue;
+        }
+        for &(j, saddle) in &graph[i] {
+            let j = j as usize;
+            let candidate = k.max(saddle);
+            if candidate < spill[j] {
+                spill[j] = candidate;
+                heap.push(Reverse((candidate, j)));
             }
         }
-        if !needs_global {
-            return Ok(filled);
-        }
-        for i in 0..len {
-            if outlets[i] && dem.is_valid(i) {
-                g_seen[i] = true;
-                g_heap.push(Reverse((monotone_f32_key(g_filled[i]), i)));
-            }
-        }
-        loop {
-            let (sz, i) = if let Some(entry) = g_q.pop_front() {
-                entry
-            } else if let Some(Reverse((_, idx))) = g_heap.pop() {
-                (g_filled[idx], idx)
-            } else {
-                break;
-            };
-            for d in 0..8 {
-                let Some(j) = step_cell(w, h, i, d) else {
-                    continue;
-                };
-                if g_seen[j] || !dem.is_valid(j) {
-                    continue;
-                }
-                g_seen[j] = true;
-                if g_filled[j] <= sz {
-                    g_filled[j] = sz;
-                    g_q.push_back((sz, j));
-                } else {
-                    g_heap.push(Reverse((monotone_f32_key(g_filled[j]), j)));
-                }
-            }
-        }
-        let _ = is_border;
-        return Ok(g_filled);
     }
-
-    priority_flood_serial(dem, outlets, epsilon_m)
+    for (z, node) in filled.iter_mut().zip(labels) {
+        if node == u32::MAX {
+            continue;
+        }
+        let key = spill[node as usize];
+        if key > monotone_f32_key(*z) {
+            // The monotone sign-bit transform is its own inverse.
+            *z = f32::from_bits((key ^ (((key >> 31) as u32 >> 1) as i32)) as u32);
+        }
+    }
+    Ok(filled)
 }
 
 fn route_d8_and_flats(dem: &GridView<'_>, filled: &[f32], outlets: &[bool]) -> Vec<u8> {
@@ -444,20 +436,20 @@ fn dinf_cell(dem: &GridView<'_>, filled: &[f32], i: usize) -> (f64, Option<(usiz
         let s1 = (e0 - e1) / l1;
         let s2 = (e1 - e2) / l2;
         let diag = libm::hypot(l1, l2);
-        let r_max = libm::atan2(l2, l1);
-        let (r, slope) = if s1 <= 0.0 && s2 <= 0.0 {
-            continue;
+        let r_max = if l1 == l2 {
+            FRAC_PI_4
         } else {
-            let mut r = libm::atan2(s2, s1);
-            if r < 0.0 {
-                r = 0.0;
-                (r, s1)
-            } else if r > r_max {
-                r = r_max;
-                (r, (e0 - e2) / diag)
-            } else {
-                (r, libm::hypot(s1, s2))
+            libm::atan2(l2, l1)
+        };
+        let (r, slope) = if s2 <= 0.0 {
+            if s1 <= 0.0 {
+                continue;
             }
+            (0.0, s1)
+        } else if s1 <= 0.0 || s2 * l1 > s1 * l2 {
+            (r_max, (e0 - e2) / diag)
+        } else {
+            (libm::atan2(s2, s1), libm::hypot(s1, s2))
         };
         if slope > best_slope {
             best_slope = slope;
@@ -468,7 +460,6 @@ fn dinf_cell(dem: &GridView<'_>, filled: &[f32], i: usize) -> (f64, Option<(usiz
         }
     }
 
-    let _ = FRAC_PI_4;
     (best_angle, best_split)
 }
 
