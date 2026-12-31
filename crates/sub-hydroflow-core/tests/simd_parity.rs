@@ -69,50 +69,30 @@ fn wet_front_crosses_reconstruction_tile_with_nodata_and_rain() {
 }
 
 #[test]
-fn unforced_shortcuts_match_full_two_dimensional_steps() {
-    // A single zero-rain interval requests the same forcing and end time
-    // through the general path, including the shortened last step.
-    let mut dem = synthetic::bumpy_lake_dem(37, 9, 1.0);
-    dem.cell_size_y_m = 0.375;
-    for channel in [false, true] {
-        if channel {
-            for (i, z) in dem.values.iter_mut().enumerate() {
-                *z = ((i % 37) % 7) as f32 * 0.02;
-            }
-        }
-        let init = dem
-            .values
-            .iter()
-            .enumerate()
-            .map(|(i, &z)| {
-                if channel {
-                    if i % 37 < 19 {
-                        1.0
-                    } else {
-                        0.0
-                    }
-                } else {
-                    5.0 - f64::from(z)
-                }
-            })
-            .collect();
-        let mut cfg = SweConfig {
+fn shared_donor_at_tile_and_band_corner() {
+    // One donor touches both the eastern tile and southern worker band.
+    let w = 137;
+    let h = 67;
+    let mut dem = synthetic::bumpy_lake_dem(w as u32, h as u32, 1.);
+    dem.values.fill(0.);
+    let i = 15 * w + 127;
+    let mut init = vec![0.; w * h];
+    init[i] = 1.;
+    let r = simulate_swe(
+        &dem.as_view(),
+        &SweConfig {
             initial_depth_m: Some(init),
             boundary: BoundaryMode::ClosedReflective,
-            duration_s: 1.013,
+            max_steps: 1,
             ..Default::default()
-        };
-        let fast = simulate_swe(&dem.as_view(), &cfg).unwrap();
-        cfg.hyetograph.push(HyetographStep {
-            duration_s: cfg.duration_s,
-            rainfall_mm_h: 0.0,
-        });
-        let full = simulate_swe(&dem.as_view(), &cfg).unwrap();
-        assert_eq!(fast.steps, full.steps);
-        assert_eq!(fast.simulated_s, full.simulated_s);
-        assert_eq!(fast.total_final_m3, full.total_final_m3);
-        assert_eq!(fast.depth_m, full.depth_m);
-        assert_eq!(fast.vel_x_ms, full.vel_x_ms);
-        assert_eq!(fast.vel_y_ms, full.vel_y_ms);
+        },
+    )
+    .unwrap();
+    assert!(r.depth_m[i] < 1e-12);
+    for j in [i - 1, i + 1, i - w, i + w] {
+        assert_eq!(r.depth_m[j], 0.25);
     }
+    assert!(r.vel_x_ms[i - 1] < 0. && r.vel_x_ms[i + 1] > 0.);
+    assert!(r.vel_y_ms[i - w] < 0. && r.vel_y_ms[i + w] > 0.);
+    assert!((r.total_final_m3 - 1.).abs() < 1e-12);
 }

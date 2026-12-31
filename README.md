@@ -18,7 +18,9 @@
 
 Rust 1.89 or newer is required for stable AVX-512 intrinsics. The CLI enables
 `std`, `simd` and Rayon by default. On x86-64 we dispatch row kernels to
-AVX-512F, AVX2, SSE4.1 or SSE2. Eight-face HLL batches use AVX-512F.
+AVX-512F, AVX2, SSE4.1 or SSE2. The SWE predictor, HLL fluxes, donor
+limiter and CFL calculation use eight, four or two f64 lanes on AVX-512F,
+AVX2 or SSE2 respectively. NEON and WASM SIMD128 use two f64 lanes.
 CRC32C uses SSE4.2 with PCLMULQDQ or AVX-512 VPCLMULQDQ folding on long
 inputs, and the CRC extension on AArch64. Binary16 packing uses AVX2/F16C
 or AVX-512F/BW/VL with GFNI to preserve signed canonical NaNs. Bare-metal builds
@@ -42,14 +44,16 @@ timesteps, subgrid areas and Green-Ampt infiltration.
 Run `sub-hydroflow bench --json --original` for the five original workloads.
 Omit `--original` to include a moving wet front, nodata, tiled 512 and 1024
 grids, CRC32C and half-float packing. The original SWE case starts at rest.
-The solver reuses unchanged unforced steps at the same timestep. The moving
-front is a closed channel with identical rows, so one row represents the
-whole grid. Both cases retain the 2D CFL limit and full raster volume sums.
+The wet-front case starts with a half-filled closed channel. Both run all
+200 steps on the full 2D grid. We stream 128-column tiles with three halo
+cells on each side so neighbouring donors see the same fluxes. With Rayon,
+large grids split into row bands and combine water budgets in band order.
 
 Parity tests require identical CRCs, filled elevation bits and row results.
-HLL faces allow 1e-13 times the greater of one and the absolute reference
-value. GPU tests compare f32 SVF within 2e-6 and single-step depth and
-discharge within 2e-5 using an available software adapter.
+SWE tests compare depth and both velocity fields against the scalar
+solver across tile and row-band boundaries. GPU tests compare f32 SVF
+within 2e-6 and single-step depth and discharge within 2e-5 using an
+available software adapter.
 
 ## License
 
