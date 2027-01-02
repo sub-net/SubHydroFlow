@@ -152,7 +152,7 @@ pub extern "C" fn sub_hydroflow_error() -> *const c_char {
 /// or a null, zero-length buffer.
 #[no_mangle]
 pub unsafe extern "C" fn sub_hydroflow_free(buf: SubHydroBuffer) {
-    if !buf.data.is_null() && buf.len > 0 {
+    if !buf.data.is_null() && buf.len > 0 && buf.len <= isize::MAX as usize {
         // SAFETY: the caller returns the original unique Box allocation with its exact length.
         unsafe {
             let slice_ptr = ptr::slice_from_raw_parts_mut(buf.data, buf.len);

@@ -74,9 +74,64 @@ fn read_shf(path: &PathBuf) -> io::Result<Vec<u8>> {
     read_bounded(file, len)
 }
 
+fn checked<T, E: std::fmt::Display>(result: Result<T, E>) -> T {
+    result.unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        process::exit(1)
+    })
+}
+
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid output path"))?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    let pid = process::id();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut tmp = None;
+    for attempt in 0..16u32 {
+        let cand = parent.join(format!(
+            ".{}.tmp.{pid}.{stamp}.{attempt}",
+            file_name.to_string_lossy()
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&cand)
+        {
+            Ok(f) => {
+                tmp = Some((cand, f));
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (tmp_path, mut file) =
+        tmp.ok_or_else(|| io::Error::other("failed to allocate unique temp file"))?;
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    drop(file);
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
 fn write_out(path: &Option<PathBuf>, bytes: &[u8]) {
     if let Some(p) = path {
-        if let Err(e) = fs::write(p, bytes) {
+        if let Err(e) = write_atomic(p, bytes) {
             eprintln!("error: failed to write {}: {e}", p.display());
             process::exit(1);
         }
@@ -129,7 +184,7 @@ fn cmd_drain(args: &[String]) {
         nodata_bits: dem.nodata_bits,
         payload_len: 0,
     };
-    let blob = encode_shf1(
+    let blob = checked(encode_shf1(
         &hdr,
         &[
             LayerSlice {
@@ -148,8 +203,7 @@ fn cmd_drain(args: &[String]) {
                 bytes: &twi_b,
             },
         ],
-    )
-    .unwrap();
+    ));
     write_out(&out, &blob);
     if json {
         println!(
@@ -233,7 +287,7 @@ fn cmd_swe(args: &[String]) {
         nodata_bits: dem.nodata_bits,
         payload_len: 0,
     };
-    let blob = encode_shf1(
+    let blob = checked(encode_shf1(
         &hdr,
         &[
             LayerSlice {
@@ -252,8 +306,7 @@ fn cmd_swe(args: &[String]) {
                 bytes: &vy_b,
             },
         ],
-    )
-    .unwrap();
+    ));
     write_out(&out, &blob);
     if json {
         println!(
@@ -321,7 +374,10 @@ fn cmd_microclimate(args: &[String]) {
         eprintln!("error: binary built without --features gpu");
         process::exit(2);
     }
-    let res = analyze_microclimate(&dem.as_view(), &MicroclimateConfig::default()).unwrap();
+    let res = checked(analyze_microclimate(
+        &dem.as_view(),
+        &MicroclimateConfig::default(),
+    ));
     let svf_b = pack_f32_le(&res.svf);
     let beam_b = pack_f32_le(&res.beam_factor);
     let hdr = ShfHeader {
@@ -338,7 +394,7 @@ fn cmd_microclimate(args: &[String]) {
         nodata_bits: dem.nodata_bits,
         payload_len: 0,
     };
-    let blob = encode_shf1(
+    let blob = checked(encode_shf1(
         &hdr,
         &[
             LayerSlice {
@@ -352,8 +408,7 @@ fn cmd_microclimate(args: &[String]) {
                 bytes: &beam_b,
             },
         ],
-    )
-    .unwrap();
+    ));
     write_out(&out, &blob);
     if json {
         println!(
@@ -401,7 +456,7 @@ fn cmd_river(args: &[String]) {
         usage();
     }
     let bed = alpine_streambed_dem(width, height, 1.0);
-    let res = solve_river_flow(&bed.as_view(), &RiverConfig::default()).unwrap();
+    let res = checked(solve_river_flow(&bed.as_view(), &RiverConfig::default()));
     let hdr = ShfHeader {
         flags: 0,
         boundary_mode: BoundaryMode::ClosedReflective,
@@ -416,15 +471,14 @@ fn cmd_river(args: &[String]) {
         nodata_bits: DEFAULT_NODATA_BITS,
         payload_len: 0,
     };
-    let blob = encode_shf1(
+    let blob = checked(encode_shf1(
         &hdr,
         &[LayerSlice {
             kind: LayerKind::RiverRgba16f,
             encoding: LayerEncoding::RawRgba16f,
             bytes: &res.rgba16f,
         }],
-    )
-    .unwrap();
+    ));
     write_out(&out, &blob);
     if json {
         println!(
@@ -463,7 +517,11 @@ fn cmd_eikonal(args: &[String]) {
     }
     check_size(size, size);
     let bed = hemispherical_bowl_dem(size, size, 1.0, 4.0, size as f32 * 0.45);
-    let res = bake_eikonal_shoal(&bed.as_view(), 5.0, &EikonalConfig::default()).unwrap();
+    let res = checked(bake_eikonal_shoal(
+        &bed.as_view(),
+        5.0,
+        &EikonalConfig::default(),
+    ));
     let hdr = ShfHeader {
         flags: 0,
         boundary_mode: BoundaryMode::OpenOutflow,
@@ -478,15 +536,14 @@ fn cmd_eikonal(args: &[String]) {
         nodata_bits: DEFAULT_NODATA_BITS,
         payload_len: 0,
     };
-    let blob = encode_shf1(
+    let blob = checked(encode_shf1(
         &hdr,
         &[LayerSlice {
             kind: LayerKind::EikonalRgba16f,
             encoding: LayerEncoding::RawRgba16f,
             bytes: &res.rgba16f,
         }],
-    )
-    .unwrap();
+    ));
     write_out(&out, &blob);
     if json {
         println!(
@@ -558,7 +615,11 @@ fn cmd_bench(args: &[String]) {
 
     let pf_dem = crater_basin_dem(512, 512, 1.0);
     let t0 = Instant::now();
-    let _ = analyze_drainage(&pf_dem.as_view(), None, &DrainageConfig::default()).unwrap();
+    let _ = checked(analyze_drainage(
+        &pf_dem.as_view(),
+        None,
+        &DrainageConfig::default(),
+    ));
     let pf_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let swe_dem = bumpy_lake_dem(128, 128, 1.0);
@@ -568,7 +629,7 @@ fn cmd_bench(args: &[String]) {
         .map(|&z| (5.0 - f64::from(z)).max(0.0))
         .collect();
     let t1 = Instant::now();
-    let swe_res = simulate_swe(
+    let swe_res = checked(simulate_swe(
         &swe_dem.as_view(),
         &SweConfig {
             duration_s: 100.0,
@@ -578,23 +639,29 @@ fn cmd_bench(args: &[String]) {
             initial_depth_m: Some(init_h),
             ..SweConfig::default()
         },
-    )
-    .unwrap();
+    ));
     let swe_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
     let mc_dem = crater_basin_dem(256, 256, 1.0);
     let t2 = Instant::now();
-    let _ = analyze_microclimate(&mc_dem.as_view(), &MicroclimateConfig::default()).unwrap();
+    let _ = checked(analyze_microclimate(
+        &mc_dem.as_view(),
+        &MicroclimateConfig::default(),
+    ));
     let mc_ms = t2.elapsed().as_secs_f64() * 1000.0;
 
     let rv_dem = alpine_streambed_dem(128, 64, 1.0);
     let t3 = Instant::now();
-    let _ = solve_river_flow(&rv_dem.as_view(), &RiverConfig::default()).unwrap();
+    let _ = checked(solve_river_flow(&rv_dem.as_view(), &RiverConfig::default()));
     let rv_ms = t3.elapsed().as_secs_f64() * 1000.0;
 
     let ek_dem = hemispherical_bowl_dem(256, 256, 1.0, 4.0, 100.0);
     let t4 = Instant::now();
-    let _ = bake_eikonal_shoal(&ek_dem.as_view(), 5.0, &EikonalConfig::default()).unwrap();
+    let _ = checked(bake_eikonal_shoal(
+        &ek_dem.as_view(),
+        5.0,
+        &EikonalConfig::default(),
+    ));
     let ek_ms = t4.elapsed().as_secs_f64() * 1000.0;
 
     // Keep an identical five-case workload available for wall-time comparisons.
@@ -604,44 +671,41 @@ fn cmd_bench(args: &[String]) {
         let mut record = |key: &str, start: Instant| {
             let ms = start.elapsed().as_secs_f64() * 1000.0;
             if json {
-                write!(extra, ",\"{key}_ms\":{ms:.3}").unwrap();
+                checked(write!(extra, ",\"{key}_ms\":{ms:.3}"));
             } else {
-                write!(extra, " {key}={ms:.3}ms").unwrap();
+                checked(write!(extra, " {key}={ms:.3}ms"));
             }
         };
         let start = Instant::now();
-        black_box(
-            analyze_drainage(
-                &pf_dem.as_view(),
-                None,
-                &DrainageConfig {
-                    tile_size: 64,
-                    ..Default::default()
-                },
-            )
-            .unwrap(),
-        );
+        black_box(checked(analyze_drainage(
+            &pf_dem.as_view(),
+            None,
+            &DrainageConfig {
+                tile_size: 64,
+                ..Default::default()
+            },
+        )));
         record("priority_flood_tiled_512", start);
         let big = crater_basin_dem(1024, 1024, 1.0);
         let start = Instant::now();
-        black_box(
-            analyze_drainage(
-                &big.as_view(),
-                None,
-                &DrainageConfig {
-                    tile_size: 128,
-                    ..Default::default()
-                },
-            )
-            .unwrap(),
-        );
+        black_box(checked(analyze_drainage(
+            &big.as_view(),
+            None,
+            &DrainageConfig {
+                tile_size: 128,
+                ..Default::default()
+            },
+        )));
         record("priority_flood_tiled_1024", start);
         let mut holes = mc_dem;
         for v in holes.values.iter_mut().step_by(19) {
             *v = f32::NAN;
         }
         let start = Instant::now();
-        black_box(analyze_microclimate(&holes.as_view(), &MicroclimateConfig::default()).unwrap());
+        black_box(checked(analyze_microclimate(
+            &holes.as_view(),
+            &MicroclimateConfig::default(),
+        )));
         record("microclimate_nodata_256", start);
         let mut front = swe_dem;
         front.values.fill(0.0);
@@ -649,7 +713,7 @@ fn cmd_bench(args: &[String]) {
             .map(|i| if i % 128 < 64 { 1.0 } else { 0.0 })
             .collect();
         let start = Instant::now();
-        let result = simulate_swe(
+        let result = checked(simulate_swe(
             &front.as_view(),
             &SweConfig {
                 initial_depth_m: Some(initial),
@@ -658,8 +722,7 @@ fn cmd_bench(args: &[String]) {
                 boundary: BoundaryMode::ClosedReflective,
                 ..Default::default()
             },
-        )
-        .unwrap();
+        ));
         record("swe_wet_dry_128x200", start);
         assert_eq!(result.steps, 200);
         assert!((result.total_final_m3 - result.total_initial_m3).abs() <= 1e-6);

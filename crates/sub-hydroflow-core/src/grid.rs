@@ -358,13 +358,21 @@ pub fn downsample_dem(dem: &GridView<'_>, max_side: u32) -> Result<OwnedGrid, Hy
         })
         .collect();
 
+    let cell_size_x_m = dem.cell_size_x_m * factor as f32;
+    let cell_size_y_m = dem.cell_size_y_m * factor as f32;
+    if !cell_size_x_m.is_finite() || !cell_size_y_m.is_finite() {
+        return Err(HydroError::InvalidParameter(
+            "downsampled cell size overflow",
+        ));
+    }
+
     Ok(OwnedGrid {
         width: out_w as u32,
         height: out_h as u32,
         origin_x_m: dem.origin_x_m,
         origin_y_m: dem.origin_y_m,
-        cell_size_x_m: dem.cell_size_x_m * factor as f32,
-        cell_size_y_m: dem.cell_size_y_m * factor as f32,
+        cell_size_x_m,
+        cell_size_y_m,
         nodata_bits: dem.nodata_bits,
         values,
         subgrid: Some(SubgridArea {

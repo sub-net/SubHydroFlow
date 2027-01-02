@@ -329,6 +329,11 @@ fn simulate_with(
         }
     }
 
+    if !min_dt.is_finite() || min_dt < 1e-9 {
+        return Err(HydroError::InvalidParameter(
+            "CFL timestep falls below 1e-9 s",
+        ));
+    }
     let mut old = Water {
         h: depth,
         u: vec![0.; len],
@@ -352,6 +357,11 @@ fn simulate_with(
     let mut max_velocity_ms = 0.0f64;
 
     while t_s < total_s - 1e-12 && steps < cfg.max_steps {
+        if !min_dt.is_finite() || min_dt < 1e-9 {
+            return Err(HydroError::InvalidParameter(
+                "CFL timestep falls below 1e-9 s",
+            ));
+        }
         let (rain_ms, until_bound) = cfg.rainfall_at(t_s, total_s);
         let dt = min_dt.min(until_bound).max(1e-9).min(total_s - t_s);
         let mut step = Step {

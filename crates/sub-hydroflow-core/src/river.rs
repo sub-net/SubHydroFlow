@@ -138,6 +138,11 @@ pub fn solve_river_flow(bed: &GridView<'_>, cfg: &RiverConfig) -> Result<RiverRe
     if !cfg.discharge_scale.is_finite() || cfg.discharge_scale <= 0.0 {
         return Err(HydroError::InvalidParameter("discharge_scale must be > 0"));
     }
+    if !cfg.obstacle_height_m.is_finite() {
+        return Err(HydroError::InvalidParameter(
+            "obstacle_height_m must be finite",
+        ));
+    }
     let w = bed.width as usize;
     let h = bed.height as usize;
     if w < 4 || h < 4 {
